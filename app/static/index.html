@@ -85,7 +85,7 @@
 
     <section id="view-relay" class="view">
       <div class="panel">
-        <div class="panel-head"><h3>API 中转</h3></div>
+        <div class="panel-head"><h3>API 中转</h3><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span style="color:var(--muted);font-size:12px">调用地址</span><code id="relayBase" style="font-size:13px"></code><button class="btn ghost small" id="copyBaseBtn">复制地址</button></div></div>
         <div style="display:grid;gap:12px;padding:16px">
           <p style="color:var(--muted);font-size:13px;margin:0">本地只要把 base_url 换成下面这个地址，鉴权照旧用该账户自己的 BreezeBlue Key，请求会被原样转发到 BreezeBlue，计费也走那个账户。</p>
           <div style="display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(210px,1fr))">
@@ -115,7 +115,7 @@
 
     <section id="view-voice" class="view">
       <div class="panel">
-        <div class="panel-head"><h3>音色工坊</h3><span style="color:var(--muted);font-size:12px">上传一段音频或视频就能克隆出音色，存好后直接拿去合成</span></div>
+        <div class="panel-head"><h3>音色工坊</h3><span style="color:var(--muted);font-size:12px">上传音频或视频就能克隆音色，试听满意就留着，不满意点「删掉它」腾位</span></div>
         <div style="display:grid;gap:12px;padding:16px">
           <div style="display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(210px,1fr))">
             <label style="display:block"><span>用哪个账户</span><select id="voiceAccount"></select></label>
