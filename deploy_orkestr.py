@@ -109,7 +109,20 @@ def main() -> None:
         raise SystemExit(f"触发部署失败 HTTP {status}: {data}")
     print(f"部署已触发 id={str(data.get('id'))[:8]} status={data.get('status')}")
     wait_live(str(data.get("id") or ""))
-    print(f"线上已是新版本：{APP_URL}")
+    confirm_reachable()
+
+
+def confirm_reachable(retries: int = 5) -> None:
+    """Going live on the platform is not enough; the route has to actually follow it."""
+    orkestr("POST", f"/projects/{PROJECT_ID}/wake")
+    for attempt in range(retries):
+        status, _ = call("POST", f"{APP_URL}/api/login", {"username": ADMIN_USER, "password": ADMIN_PASSWORD})
+        if status == 200:
+            print(f"线上已是新版本并且可访问：{APP_URL}")
+            return
+        print(f"  外部访问还是 HTTP {status}，{attempt + 2}/{retries} 重试（节点路由/DNS 可能还在收敛）...", flush=True)
+        time.sleep(8)
+    print("部署已完成，但外部访问仍未通。跑 check_live.py 会指出是本机 DNS 还是容器问题。")
 
 
 if __name__ == "__main__":

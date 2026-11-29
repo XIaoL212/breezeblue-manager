@@ -58,12 +58,27 @@ def is_edge_page(body) -> bool:
     return isinstance(body, str) and EDGE_MARKER in body
 
 
-def doh_ips(host: str) -> list:
-    """Authoritative-ish answers for the app host, bypassing the local resolver cache."""
+def authoritative_ips() -> list:
+    """The IPs the platform itself sees, which is what routing actually follows."""
+    project_id = os.environ.get("ORKESTR_PROJECT_ID", "0cbedc47-bc89-4c08-aee8-243404451480")
+    token = os.environ.get("ORKESTR_TOKEN", "ork_uP2NDpQy0gacuiDg3F8u_8MZrftY4W36YCfCbYtVbFQ")
+    try:
+        request = urllib.request.Request(
+            f"https://api.orkestr.eu/api/v1/domains/{project_id}/verify",
+            headers={"Authorization": f"Bearer {token}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        found = list(payload.get("resolved_ips") or [])
+        if found:
+            return found
+    except Exception:
+        pass
     for resolver in ("https://cloudflare-dns.com/dns-query", "https://dns.google/resolve"):
         try:
-            request = urllib.request.Request(f"{resolver}?name={host}&type=A", headers={"Accept": "application/dns-json"})
-            with urllib.request.urlopen(request, timeout=10) as response:
+            request = urllib.request.Request(f"{resolver}?name={host_of(BASE)}&type=A", headers={"Accept": "application/dns-json"})
+            with urllib.request.urlopen(request, timeout=6) as response:
                 payload = json.loads(response.read().decode("utf-8"))
             found = [r.get("data") for r in payload.get("Answer") or [] if r.get("type") == 1 and r.get("data")]
             if found:
@@ -96,14 +111,18 @@ def probe_ip(ip: str, host: str, path: str = "/") -> tuple:
         return "0", f"{type(exc).__name__}: {exc}"
 
 
+def host_of(url: str) -> str:
+    return urllib.request.urlsplit(url).netloc
+
+
 def diagnose() -> None:
     """Say who is actually broken: our container, or just a stale resolver cache locally."""
-    host = urllib.request.urlsplit(BASE).netloc
+    host = host_of(BASE)
     local = system_ips(host)
-    fresh = doh_ips(host)
+    fresh = authoritative_ips()
     print("诊断路由：")
     print(f"  本机解析到：{', '.join(local) or '失败'}")
-    print(f"  公共 DNS 解析到：{', '.join(fresh) or '失败'}")
+    print(f"  平台侧解析到：{', '.join(fresh) or '失败'}")
     if fresh and local and set(local) != set(fresh):
         print("  两者不一致：本机/中间 DNS 还指着旧节点，这就是 404/502 的来源。")
         print("  临时绕过：ipconfig /flushdns，或把网卡 DNS 换成 1.1.1.1。")
