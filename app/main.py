@@ -918,6 +918,27 @@ async def save_voice(aid: int, body: VoiceSaveIn, admin: str = Depends(get_admin
     return {"ok": True, "saved": saved, "item": account_public(get_account_row(int(row["id"])), include_catalog=True)}
 
 
+@app.delete("/api/accounts/{aid}/voice/{voice_id}")
+async def remove_saved_voice(aid: int, voice_id: str, admin: str = Depends(get_admin)):
+    """Drop a voice we just made, because the free plan only allows a few saved voices."""
+    row = get_account_row(aid)
+    if not row:
+        raise HTTPException(404, "账户不存在")
+    if not row["api_key"]:
+        raise HTTPException(409, "BreezeBlue API Key 尚未生成")
+    try:
+        removed = await breezeblue.delete_voice(
+            str(row["api_key"]), voice_id=voice_id, base_url=str(row["base_url"] or API_BASE_URL)
+        )
+    except breezeblue.BreezeBlueError as exc:
+        raise HTTPException(exc.status_code if 400 <= exc.status_code < 500 else 502, str(exc))
+    try:
+        await breezeblue_sync_account(int(row["id"]))
+    except Exception:
+        pass
+    return {"ok": True, "removed": removed, "item": account_public(get_account_row(int(row["id"])), include_catalog=True)}
+
+
 @app.delete("/api/accounts/{aid}")
 async def delete_account(aid: int, admin: str = Depends(get_admin)):
     if not get_account_row(aid):

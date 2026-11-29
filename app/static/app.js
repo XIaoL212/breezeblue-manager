@@ -436,6 +436,7 @@ function renderVoiceResult(data) {
   voicePreview = { data: data, generatedId: generated, clips: clips };
   const use = savedId
     ? ` <button class="btn ghost small" onclick='useSavedVoice(${JSON.stringify(savedId).replace(/'/g, "&#39;")})'>拿它去合成</button>`
+      + ` <button class="btn ghost small" onclick='dropSavedVoice(${JSON.stringify(savedId).replace(/'/g, "&#39;")})'>删掉它</button>`
     : "";
   let html = savedId
     ? `<div>已存入你的音色库：<code>${esc(savedId)}</code>${use}</div>`
@@ -522,6 +523,20 @@ function useSavedVoice(voiceId) {
   localStorage.setItem("bb_relay_preset", "__tts__");
   pendingRelayVoice = voiceId;
   switchView("relay");
+}
+
+// Free-plan accounts only get a handful of saved voices, so the workbench has to be
+// able to give a slot back as soon as a try-out goes badly.
+async function dropSavedVoice(voiceId) {
+  const id = document.getElementById("voiceAccount").value;
+  try {
+    await api(`/accounts/${id}/voice/${encodeURIComponent(voiceId)}`, { method: "DELETE" });
+    toast("已删掉 " + voiceId + "，腾出一个音色位", "ok");
+    if (voicePreview) voicePreview.generatedId = "";
+    document.getElementById("voiceSaveBtn").disabled = true;
+  } catch (err) {
+    toast(err.message, "err");
+  }
 }
 
 // The catalog is what makes the relay usable: without the account's own model

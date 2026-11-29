@@ -413,6 +413,21 @@ async def fetch_preview_audio(url: str) -> dict:
     return clip
 
 
+async def delete_voice(api_key: str, *, voice_id: str, base_url: str = DEFAULT_BASE_URL) -> dict:
+    """Free up a saved voice slot, which the free plan runs out of surprisingly fast."""
+    response = await request(
+        api_key,
+        "DELETE",
+        f"/v1/voices/{voice_id}",
+        base_url=base_url,
+        timeout=60,
+    )
+    try:
+        return response.json()
+    except Exception:
+        return {"status": "ok"}
+
+
 async def remix_presets(
     api_key: str,
     *,
