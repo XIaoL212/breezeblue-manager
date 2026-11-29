@@ -16,6 +16,7 @@ from typing import Any, Optional
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import File, Form, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -41,6 +42,10 @@ API_BASE_URL = os.environ.get("BREEZEBLUE_API_BASE_URL", "https://api.breeze.blu
 WEB_BASE_URL = os.environ.get("BREEZEBLUE_SESSION_API_BASE_URL", API_BASE_URL).rstrip("/")
 REQUEST_TIMEOUT = float(os.environ.get("BREEZEBLUE_TIMEOUT", "90"))
 SESSION_TTL = float(os.environ.get("BREEZEBLUE_SESSION_TTL", "86400"))
+# Never forwarded as-is: host would point upstream at our own domain, and the rest
+# are per-hop framing headers that httpx recomputes.
+HOP_HEADERS = {"connection", "keep-alive", "transfer-encoding", "content-encoding",
+               "content-length", "date", "server", "host"}
 AUTO_CHECKIN_ENABLED = os.environ.get("BREEZEBLUE_AUTO_CHECKIN", "1").lower() not in ("0", "false", "no", "off")
 AUTO_CHECKIN_INTERVAL = float(os.environ.get("BREEZEBLUE_CHECKIN_INTERVAL", "3600"))
 DEFAULT_ADMIN = os.environ.get("BREEZEBLUE_ADMIN_USER", "XIaoL")
@@ -166,12 +171,13 @@ def account_public(row, include_catalog: bool = False) -> Optional[dict]:
     status = str(row["status"] or "pending_login")
     if not status:
         status = "connected" if row["api_key"] else "pending_login"
+    upstream = str(row["base_url"] or API_BASE_URL)
     result = {
         "id": int(row["id"]),
         "label": str(row["label"] or f"BreezeBlue #{row['id']}"),
         "email": mask_email(row["email"] or ""),
         "full_email": str(row["email"] or ""),
-        "base_url": API_BASE_URL,
+        "base_url": upstream,
         "enabled": bool(row["enabled"]),
         "status": status,
         "plan_code": str(row["plan_code"] or ""),
@@ -189,7 +195,7 @@ def account_public(row, include_catalog: bool = False) -> Optional[dict]:
         "current_key": account.get("current_key") or {},
         "balance": account.get("balance") or {},
         "entitlements": account.get("entitlements") or {},
-        "relay_base_url": f"{API_BASE_URL}/v1",
+        "relay_base_url": f"{upstream}/v1",
         # Counts are cheap and always useful; the full catalog is opt-in so the
         # account list payload stays small on the 512 MB container.
         "model_count": len(models if isinstance(models, list) else []),
@@ -496,6 +502,7 @@ def init_db() -> None:
                 fingerprint_json TEXT DEFAULT '{}',
                 status TEXT DEFAULT 'pending_login',
                 plan_code TEXT DEFAULT '',
+                base_url TEXT DEFAULT '',
                 credits REAL DEFAULT 0,
                 account_json TEXT DEFAULT '{}',
                 models_json TEXT DEFAULT '[]',
@@ -528,7 +535,25 @@ def init_db() -> None:
             conn.execute("UPDATE admins SET password_hash=? WHERE username=?", (pw_hash, DEFAULT_ADMIN))
         else:
             conn.execute("INSERT INTO admins(username,password_hash,created_at) VALUES(?,?,?)", (DEFAULT_ADMIN, pw_hash, now_iso()))
+    ensure_columns()
     return seed_accounts_from_env()
+
+
+def ensure_columns() -> None:
+    """Grow the schema in place; container-local rows come back from a snapshot, not from a reset."""
+    wanted = {
+        # Each account carries the upstream it belongs to so a second site can be
+        # added later without rewriting the relay.
+        "base_url": "TEXT DEFAULT ''",
+    }
+    with db() as conn:
+        try:
+            existing = {str(r["name"]) for r in conn.execute("PRAGMA table_info(accounts)").fetchall()}
+        except Exception:
+            return
+        for column, kind in wanted.items():
+            if column not in existing:
+                conn.execute(f"ALTER TABLE accounts ADD COLUMN {column} {kind}")
 
 
 def seed_accounts_from_env() -> list:
@@ -697,6 +722,100 @@ async def get_account_catalog(aid: int, admin: str = Depends(get_admin)):
     }
 
 
+class VoiceDesignIn(BaseModel):
+    description: str
+    text: str = ""
+    model_id: str = ""
+    language_code: str = "zh"
+    preview_count: int = 1
+
+
+class VoiceSaveIn(BaseModel):
+    generated_voice_id: str
+    name: str
+    language_code: str = "zh"
+    description: str = ""
+
+
+@app.post("/api/accounts/{aid}/voice/clone")
+async def clone_voice(
+    aid: int,
+    file: UploadFile = File(...),
+    name: str = Form(""),
+    description: str = Form(""),
+    language_code: str = Form(""),
+    remove_background_noise: bool = Form(True),
+    admin: str = Depends(get_admin),
+):
+    """Upload a sample here and get a cloned voice back; the file goes straight upstream."""
+    row = get_account_row(aid)
+    if not row:
+        raise HTTPException(404, "账户不存在")
+    raw = await file.read()
+    try:
+        preview = await breezeblue.clone_preview(
+            str(row["api_key"]),
+            filename=file.filename or "reference.mp3",
+            raw=raw,
+            mime=file.content_type or "application/octet-stream",
+            name=name,
+            description=description,
+            language_code=language_code,
+            remove_background_noise=bool(remove_background_noise),
+            base_url=str(row["base_url"] or API_BASE_URL),
+        )
+    except breezeblue.BreezeBlueError as exc:
+        raise HTTPException(exc.status_code if 400 <= exc.status_code < 500 else 502, str(exc))
+    return {"ok": True, "preview": preview}
+
+
+@app.post("/api/accounts/{aid}/voice/design")
+async def design_voice(aid: int, body: VoiceDesignIn, admin: str = Depends(get_admin)):
+    """Describe a voice in words instead of handing over a recording."""
+    row = get_account_row(aid)
+    if not row:
+        raise HTTPException(404, "账户不存在")
+    try:
+        preview = await breezeblue.design_preview(
+            str(row["api_key"]),
+            description=body.description,
+            text=body.text,
+            model_id=body.model_id,
+            language_code=body.language_code,
+            preview_count=body.preview_count,
+            base_url=str(row["base_url"] or API_BASE_URL),
+        )
+    except breezeblue.BreezeBlueError as exc:
+        raise HTTPException(exc.status_code if 400 <= exc.status_code < 500 else 502, str(exc))
+    return {"ok": True, "preview": preview}
+
+
+@app.post("/api/accounts/{aid}/voice/save")
+async def save_voice(aid: int, body: VoiceSaveIn, admin: str = Depends(get_admin)):
+    """Turn a preview into a real voice, then keep the catalog in step so it is usable right away."""
+    row = get_account_row(aid)
+    if not row:
+        raise HTTPException(404, "账户不存在")
+    if not row["api_key"]:
+        raise HTTPException(409, "BreezeBlue API Key 尚未生成")
+    try:
+        saved = await breezeblue.save_preview(
+            str(row["api_key"]),
+            generated_voice_id=body.generated_voice_id,
+            name=body.name,
+            language_code=body.language_code,
+            description=body.description,
+            base_url=str(row["base_url"] or API_BASE_URL),
+        )
+    except breezeblue.BreezeBlueError as exc:
+        raise HTTPException(exc.status_code if 400 <= exc.status_code < 500 else 502, str(exc))
+    try:
+        await breezeblue_sync_account(int(row["id"]))
+    except Exception:
+        pass
+    return {"ok": True, "saved": saved, "item": account_public(get_account_row(int(row["id"])), include_catalog=True)}
+
+
 @app.delete("/api/accounts/{aid}")
 async def delete_account(aid: int, admin: str = Depends(get_admin)):
     if not get_account_row(aid):
@@ -862,7 +981,8 @@ def resolve_relay_account(request: Request, caller: dict):
 
 @app.api_route("/v1/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
 async def relay_v1(rest: str, request: Request):
-    row = resolve_relay_account(request, relay_caller(request))
+    caller = relay_caller(request)
+    row = resolve_relay_account(request, caller)
     if not row["api_key"]:
         try:
             await breezeblue_auto_login(int(row["id"]), create_key=True)
@@ -872,16 +992,16 @@ async def relay_v1(rest: str, request: Request):
     if not row or not row["api_key"]:
         raise HTTPException(409, "BreezeBlue API Key 尚未生成")
     body = await request.body()
-    upstream_headers = {
-        "xi-api-key": str(row["api_key"]),
-        "Authorization": f"Bearer {str(row['api_key'])}",
-    }
-    if request.headers.get("content-type"):
-        upstream_headers["Content-Type"] = request.headers.get("content-type")
+    # Pass the caller's own headers through untouched; only fill in auth that we hold
+    # on their behalf (an admin session token is meaningless upstream).
+    upstream_headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_HEADERS}
+    if caller["kind"] == "session":
+        upstream_headers["xi-api-key"] = str(row["api_key"])
+        upstream_headers["authorization"] = f"Bearer {row['api_key']}"
     query = [(k, v) for k, v in request.query_params.multi_items() if k != "account_id"]
     client = make_client()
     try:
-        req = client.build_request(request.method, API_BASE_URL + request.url.path, headers=upstream_headers, params=query, content=body)
+        req = client.build_request(request.method, str(row["base_url"] or API_BASE_URL).rstrip("/") + request.url.path, headers=upstream_headers, params=query, content=body)
         upstream = await client.send(req, stream=True)
     except breezeblue.BreezeBlueError as exc:
         await client.aclose()
@@ -890,8 +1010,7 @@ async def relay_v1(rest: str, request: Request):
         await client.aclose()
         return JSONResponse({"detail": f"无法连接 BreezeBlue：{exc}"}, status_code=502)
 
-    hop = {"connection", "keep-alive", "transfer-encoding", "content-encoding", "content-length", "date", "server"}
-    response_headers = {k: v for k, v in upstream.headers.items() if k.lower() not in hop}
+    response_headers = {k: v for k, v in upstream.headers.items() if k.lower() not in HOP_HEADERS}
 
     async def stream_body():
         try:

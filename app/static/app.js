@@ -93,6 +93,7 @@ function switchView(name) {
   const titles = {
     dash: ["概览", "账户与签到状态"],
     accounts: ["账户列表", "账户余额、签到状态、Key 与操作"],
+    voice: ["音色工坊", "上传音频克隆声音，或按描述生成新音色"],
     relay: ["API 中转", "本地把 base_url 指到这里，鉴权照旧用该账户的 Key"],
     logs: ["签到日志", "最近签到记录"],
     backup: ["数据备份", "账户与签到数据定期快照到对象存储，重启后自动回灌"],
@@ -103,6 +104,7 @@ function switchView(name) {
   if (name === "accounts") loadAccounts();
   if (name === "logs") loadLogs();
   if (name === "relay") loadRelayDefaults();
+  if (name === "voice") loadVoiceWorkbench();
   if (name === "backup") loadBackup();
 }
 
@@ -358,6 +360,127 @@ function writeRelayBody(obj) {
   document.getElementById("relayBody").value = JSON.stringify(obj, null, 2);
 }
 
+let voicePreview = null;
+let pendingRelayVoice = "";
+
+function findKey(node, names) {
+  if (Array.isArray(node)) {
+    for (const item of node) { const found = findKey(item, names); if (found) return found; }
+  } else if (node && typeof node === "object") {
+    for (const k of Object.keys(node)) { if (names.includes(k) && typeof node[k] === "string" && node[k]) return node[k]; }
+    for (const k of Object.keys(node)) { const found = findKey(node[k], names); if (found) return found; }
+  }
+  return "";
+}
+
+function findMediaUrls(node, out) {
+  out = out || [];
+  if (Array.isArray(node)) { node.forEach(function (n) { findMediaUrls(n, out); }); }
+  else if (node && typeof node === "object") { Object.keys(node).forEach(function (k) { findMediaUrls(node[k], out); }); }
+  else if (typeof node === "string" && /\.(mp3|wav|ogg|m4a|flac)(\?|$)/i.test(node)) { out.push(node); }
+  return out;
+}
+
+function applyVoiceMode() {
+  const clone = document.getElementById("voiceMode").value === "clone";
+  document.getElementById("voiceTextWrap").hidden = clone;
+  document.getElementById("voiceDescLabel").textContent = clone ? "音色描述（克隆模式可留空）" : "想要什么样的声音（必填）";
+}
+
+async function loadVoiceWorkbench() {
+  if (!relayItems.length) {
+    try { relayItems = await api("/accounts"); } catch (err) { toast(err.message, "err"); return; }
+  }
+  fillSelect("voiceAccount", relayItems.map(function (a) {
+    return [String(a.id), `${a.label || a.email}${a.has_api_key ? "" : " · 还没建 Key"}`];
+  }), "还没有账户");
+  const sel = document.getElementById("voiceAccount");
+  const wanted = String(localStorage.getItem("bb_voice_account") || "");
+  if ([].some.call(sel.options, function (o) { return o.value === wanted; })) sel.value = wanted;
+  localStorage.setItem("bb_voice_account", sel.value);
+  applyVoiceMode();
+}
+
+function renderVoiceResult(data) {
+  const urls = findMediaUrls(data);
+  const generated = findKey(data, ["generated_voice_id", "generatedVoiceId"]);
+  voicePreview = { data: data, generatedId: generated, urls: urls };
+  let html = generated ? `<div>已生成音色 ID：<code>${esc(generated)}</code></div>` : "<div>已拿到预览，但没找到可保存的音色 ID</div>";
+  urls.forEach(function (u) { html += `<audio controls src="${esc(u)}"></audio>`; });
+  html += `<label style="display:block"><span>上游原始返回</span><textarea rows="6" readonly style="width:100%;min-height:140px">${esc(JSON.stringify(data, null, 2))}</textarea></label>`;
+  document.getElementById("voiceResult").innerHTML = html;
+  document.getElementById("voiceSaveBtn").disabled = !generated;
+}
+
+async function runVoiceWorkbench() {
+  const mode = document.getElementById("voiceMode").value;
+  const id = document.getElementById("voiceAccount").value;
+  const lang = document.getElementById("voiceLang").value.trim();
+  const name = document.getElementById("voiceName").value.trim();
+  const desc = document.getElementById("voiceDesc").value.trim();
+  if (mode === "clone" && !document.getElementById("voiceFile").files.length) { toast("先选一个参考音频", "err"); return; }
+  if (mode === "design" && !desc) { toast("用文字设计时，描述不能为空", "err"); return; }
+  const btn = document.getElementById("voiceRunBtn");
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "处理中，可能要十几秒…";
+  try {
+    let result;
+    if (mode === "clone") {
+      const file = document.getElementById("voiceFile").files[0];
+      if (file.size > 5 * 1024 * 1024) throw new Error("参考音频不能超过 5 MB");
+      const form = new FormData();
+      form.append("file", file, file.name);
+      form.append("name", name);
+      form.append("description", desc);
+      if (lang) form.append("language_code", lang);
+      const res = await fetch(`/api/accounts/${id}/voice/clone`, { method: "POST", headers: { Authorization: "Bearer " + token }, body: form });
+      const text = await res.text();
+      let body = {};
+      try { body = text ? JSON.parse(text) : {}; } catch (e) { body = { detail: text }; }
+      if (!res.ok) throw new Error(body.detail || res.statusText || "克隆失败");
+      result = body;
+    } else {
+      result = await api(`/accounts/${id}/voice/design`, { method: "POST", body: JSON.stringify({
+        description: desc, text: document.getElementById("voiceText").value, language_code: lang || "zh", preview_count: 1,
+      }) });
+    }
+    renderVoiceResult(result.preview || result);
+    toast("做好了，先试听，满意再保存", "ok");
+  } catch (err) {
+    toast(err.message, "err");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+}
+
+async function saveVoiceAsMyVoice() {
+  if (!voicePreview || !voicePreview.generatedId) return;
+  const id = document.getElementById("voiceAccount").value;
+  try {
+    const res = await api(`/accounts/${id}/voice/save`, { method: "POST", body: JSON.stringify({
+      generated_voice_id: voicePreview.generatedId,
+      name: document.getElementById("voiceName").value.trim() || "我的音色",
+      language_code: document.getElementById("voiceLang").value.trim() || "zh",
+      description: document.getElementById("voiceDesc").value.trim(),
+    }) });
+    const voiceId = findKey(res.saved, ["voice_id", "id"]) || voicePreview.generatedId;
+    document.getElementById("voiceResult").insertAdjacentHTML("beforeend",
+      `<div><span class="tag success">已保存为音色 ${esc(voiceId)}</span> <button class="btn ghost small" onclick='useSavedVoice(${JSON.stringify(voiceId).replace(/'/g, "&#39;")})'>拿它去合成</button></div>`);
+    toast("音色已保存，可以去中转合成", "ok");
+  } catch (err) {
+    toast(err.message, "err");
+  }
+}
+
+function useSavedVoice(voiceId) {
+  localStorage.setItem("bb_relay_account", document.getElementById("voiceAccount").value);
+  localStorage.setItem("bb_relay_preset", "__tts__");
+  pendingRelayVoice = voiceId;
+  switchView("relay");
+}
+
 // The catalog is what makes the relay usable: without the account's own model
 // and voice list the user has to guess an id to put in the path.
 async function refreshRelayCatalog() {
@@ -368,6 +491,19 @@ async function refreshRelayCatalog() {
     fillSelect("relayModel", (cat.models || []).map(function (m) { return [m.model_id, m.name || m.model_id]; }), "该账户尚未同步模型目录");
     fillSelect("relayVoice", (cat.voices || []).map(function (v) { return [v.voice_id, (v.name || v.voice_id) + (v.language_code ? " · " + v.language_code : "")]; }), "该账户尚未同步音色目录");
     if (!cat.synced_at) toast("该账户还没有同步过目录，先在账户列表点「同步」", "");
+    if (pendingRelayVoice) {
+      const voiceSel = document.getElementById("relayVoice");
+      if ([].some.call(voiceSel.options, function (o) { return o.value === pendingRelayVoice; })) {
+        voiceSel.value = pendingRelayVoice;
+        const preset = localStorage.getItem("bb_relay_preset");
+        if (preset) { document.getElementById("relayPreset").value = preset; }
+        applyRelayPreset();
+        applyRelayVoice();
+        applyRelayModel();
+        localStorage.removeItem("bb_relay_preset");
+        pendingRelayVoice = "";
+      }
+    }
   } catch (err) {
     toast(err.message, "err");
   }
@@ -515,6 +651,9 @@ document.getElementById("relayModel").addEventListener("change", applyRelayModel
 document.getElementById("relayMethod").addEventListener("change", updateRelaySnippet);
 document.getElementById("relayPath").addEventListener("input", updateRelaySnippet);
 document.getElementById("relayBody").addEventListener("input", updateRelaySnippet);
+document.getElementById("voiceMode").addEventListener("change", applyVoiceMode);
+document.getElementById("voiceRunBtn").addEventListener("click", runVoiceWorkbench);
+document.getElementById("voiceSaveBtn").addEventListener("click", saveVoiceAsMyVoice);
 document.getElementById("copySnippetBtn").addEventListener("click", async function () {
   const el = document.getElementById("relaySnippet");
   try {
