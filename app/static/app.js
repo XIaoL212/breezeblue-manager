@@ -636,6 +636,7 @@ function applyRelayVoice() {
 function updateRelaySnippet() {
   const path = document.getElementById("relayPath").value.trim() || "/v1/balance";
   const method = document.getElementById("relayMethod").value;
+  document.getElementById("relayBase").textContent = location.origin + "/v1";
   const raw = document.getElementById("relayBody").value.trim();
   const id = document.getElementById("relayAccount").value;
   const item = relayItems.find(function (a) { return String(a.id) === String(id); }) || {};
@@ -728,6 +729,21 @@ document.getElementById("copySnippetBtn").addEventListener("click", async functi
     document.execCommand("copy");
     toast("示例已复制", "ok");
   }
+});
+
+document.getElementById("copyBaseBtn").addEventListener("click", async function () {
+  const el = document.getElementById("relayBase");
+  const box = document.createElement("textarea");
+  box.value = el.textContent;
+  document.body.appendChild(box);
+  box.select();
+  try {
+    await navigator.clipboard.writeText(el.textContent);
+  } catch (e) {
+    document.execCommand("copy");
+  }
+  box.remove();
+  toast("调用地址已复制，本地把 base_url 填它就行", "ok");
 });
 
 function updateClock() {

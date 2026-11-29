@@ -738,6 +738,24 @@ class VoiceSaveIn(BaseModel):
     description: str = ""
 
 
+UPSTREAM_HINTS = (
+    ("no remaining saved voice slots", "音色库存位满了，先在列表里点「删掉它」腾一个位置再试"),
+    ("no clear speech was detected", "样本里没听出清楚的人声，换一段至少 3 秒的说话录音"),
+    ("must use mp3", "上游只收音频：MP3/WAV/M4A/FLAC/AAC/OGG/Opus/WebM/WMA/AIFF"),
+    ("not playable", "这个文件上游放不出来，换个常见音频格式再试"),
+)
+
+
+def upstream_error(exc: breezeblue.BreezeBlueError) -> HTTPException:
+    """Keep upstream's English complaints from landing raw in front of the user."""
+    message = str(exc)
+    status = exc.status_code if 400 <= exc.status_code < 500 else 502
+    for needle, hint in UPSTREAM_HINTS:
+        if needle in message.lower():
+            return HTTPException(status, hint)
+    return HTTPException(status, message)
+
+
 VIDEO_SUFFIXES = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".wmv", ".flv", ".mpg", ".mpeg", ".ts"}
 MAX_SAMPLE_BYTES = 30 * 1024 * 1024
 
@@ -819,7 +837,7 @@ async def clone_voice(
             base_url=base_url,
         )
     except breezeblue.BreezeBlueError as exc:
-        raise HTTPException(exc.status_code if 400 <= exc.status_code < 500 else 502, str(exc))
+        raise upstream_error(exc)
     preview = preview if isinstance(preview, dict) else {"value": preview}
     generated_id = str(preview.get("generated_voice_id") or "")
     saved: dict[str, Any] = {}
@@ -835,7 +853,7 @@ async def clone_voice(
                 base_url=base_url,
             ) or {}
         except breezeblue.BreezeBlueError as exc:
-            raise HTTPException(exc.status_code if 400 <= exc.status_code < 500 else 502, str(exc))
+            raise upstream_error(exc)
         saved = saved if isinstance(saved, dict) else {"value": saved}
         clip = await breezeblue.fetch_preview_audio(str(saved.get("preview_url") or ""))
         if clip:
@@ -851,7 +869,7 @@ async def clone_voice(
                 )
                 clips.append({"label": "用你填的那段文本念的", **breezeblue.audio_clip(spoken["audio"], spoken["content_type"])})
             except breezeblue.BreezeBlueError as exc:
-                raise HTTPException(exc.status_code if 400 <= exc.status_code < 500 else 502, str(exc))
+                raise upstream_error(exc)
     try:
         await breezeblue_sync_account(int(row["id"]))
     except Exception:
@@ -888,7 +906,7 @@ async def design_voice(aid: int, body: VoiceDesignIn, admin: str = Depends(get_a
             base_url=str(row["base_url"] or API_BASE_URL),
         )
     except breezeblue.BreezeBlueError as exc:
-        raise HTTPException(exc.status_code if 400 <= exc.status_code < 500 else 502, str(exc))
+        raise upstream_error(exc)
     return {"ok": True, "preview": preview}
 
 
@@ -910,7 +928,7 @@ async def save_voice(aid: int, body: VoiceSaveIn, admin: str = Depends(get_admin
             base_url=str(row["base_url"] or API_BASE_URL),
         )
     except breezeblue.BreezeBlueError as exc:
-        raise HTTPException(exc.status_code if 400 <= exc.status_code < 500 else 502, str(exc))
+        raise upstream_error(exc)
     try:
         await breezeblue_sync_account(int(row["id"]))
     except Exception:
@@ -931,7 +949,7 @@ async def remove_saved_voice(aid: int, voice_id: str, admin: str = Depends(get_a
             str(row["api_key"]), voice_id=voice_id, base_url=str(row["base_url"] or API_BASE_URL)
         )
     except breezeblue.BreezeBlueError as exc:
-        raise HTTPException(exc.status_code if 400 <= exc.status_code < 500 else 502, str(exc))
+        raise upstream_error(exc)
     try:
         await breezeblue_sync_account(int(row["id"]))
     except Exception:
