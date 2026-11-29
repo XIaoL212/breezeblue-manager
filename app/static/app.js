@@ -373,12 +373,33 @@ function findKey(node, names) {
   return "";
 }
 
-function findMediaUrls(node, out) {
+function sniffAudioMime(b64) {
+  let head = "";
+  try { head = atob(b64.slice(0, 8)); } catch (e) { return "audio/mpeg"; }
+  if (head.startsWith("RIFF")) return "audio/wav";
+  if (head.startsWith("OggS")) return "audio/ogg";
+  if (head.startsWith("ID3")) return "audio/mpeg";
+  if (head.slice(4, 8) === "ftyp") return "audio/mp4";
+  return "audio/mpeg";
+}
+
+// BreezeBlue hands previews back as base64 in the JSON body, not as a URL.
+function findMediaClips(node, out) {
   out = out || [];
-  if (Array.isArray(node)) { node.forEach(function (n) { findMediaUrls(n, out); }); }
-  else if (node && typeof node === "object") { Object.keys(node).forEach(function (k) { findMediaUrls(node[k], out); }); }
-  else if (typeof node === "string" && /\.(mp3|wav|ogg|m4a|flac)(\?|$)/i.test(node)) { out.push(node); }
+  if (Array.isArray(node)) { node.forEach(function (n) { findMediaClips(n, out); }); }
+  else if (node && typeof node === "object") {
+    Object.keys(node).forEach(function (k) {
+      if (/audio_?base_?64/i.test(k) && typeof node[k] === "string" && node[k]) out.push({ src: "data:" + sniffAudioMime(node[k]) + ";base64," + node[k] });
+      else findMediaClips(node[k], out);
+    });
+  } else if (typeof node === "string" && /\.(mp3|wav|ogg|m4a|flac)(\?|$)/i.test(node)) { out.push({ src: node }); }
   return out;
+}
+
+function shrinkJson(data) {
+  return JSON.stringify(data, function (k, v) {
+    return (typeof v === "string" && v.length > 160) ? v.slice(0, 48) + "…（共 " + v.length + " 字符）" : v;
+  }, 2);
 }
 
 function applyVoiceMode() {
@@ -402,12 +423,12 @@ async function loadVoiceWorkbench() {
 }
 
 function renderVoiceResult(data) {
-  const urls = findMediaUrls(data);
+  const clips = findMediaClips(data);
   const generated = findKey(data, ["generated_voice_id", "generatedVoiceId"]);
-  voicePreview = { data: data, generatedId: generated, urls: urls };
+  voicePreview = { data: data, generatedId: generated, clips: clips };
   let html = generated ? `<div>已生成音色 ID：<code>${esc(generated)}</code></div>` : "<div>已拿到预览，但没找到可保存的音色 ID</div>";
-  urls.forEach(function (u) { html += `<audio controls src="${esc(u)}"></audio>`; });
-  html += `<label style="display:block"><span>上游原始返回</span><textarea rows="6" readonly style="width:100%;min-height:140px">${esc(JSON.stringify(data, null, 2))}</textarea></label>`;
+  clips.forEach(function (c) { html += `<audio controls preload="none" src="${c.src}"></audio>`; });
+  html += `<label style="display:block"><span>上游原始返回</span><textarea rows="6" readonly style="width:100%;min-height:140px">${esc(shrinkJson(data))}</textarea></label>`;
   document.getElementById("voiceResult").innerHTML = html;
   document.getElementById("voiceSaveBtn").disabled = !generated;
 }
