@@ -124,18 +124,24 @@ function statusTag(status) {
   return `<span class="tag ${cls}">${esc(map[status] || status || "未验证")}</span>`;
 }
 
+let relayItems = [];
+
 async function loadAccounts() {
   try {
     const accounts = await api("/accounts");
+    relayItems = accounts;
     if (!accounts.length) {
-      document.getElementById("accountTable").innerHTML = "<tr><td colspan='7' style='text-align:center;color:var(--muted);padding:30px'>暂无账户</td></tr>";
+      document.getElementById("accountTable").innerHTML = "<tr><td colspan='8' style='text-align:center;color:var(--muted);padding:30px'>暂无账户</td></tr>";
       return;
     }
-    let html = "<thead><tr><th>ID</th><th>账户</th><th>状态</th><th>积分</th><th>今日签到</th><th>API Key</th><th>操作</th></tr></thead><tbody>";
+    let html = "<thead><tr><th>ID</th><th>账户</th><th>状态</th><th>积分</th><th>今日签到</th><th>API Key</th><th>可调用目录</th><th>操作</th></tr></thead><tbody>";
     for (const a of accounts) {
       const checkin = a.checked_in_today ? '<span class="tag success">已签到</span>' : '<span class="tag danger">未签到</span>';
       const key = a.has_api_key ? `<span title="${esc(a.api_key_masked)}">${esc(a.api_key_masked || "已创建")}</span>` : "<span style='color:var(--muted)'>未创建</span>";
-      html += `<tr><td>${a.id}</td><td><div>${esc(a.email)}</div><small style='color:var(--muted)'>${esc(a.label || "")}</small></td><td>${statusTag(a.status)}</td><td>${Number(a.credits || 0).toLocaleString()}</td><td>${checkin}</td><td>${key}</td><td style='white-space:nowrap'>
+      const catalog = (a.model_count || a.voice_count)
+        ? `<span title="模型 ${a.model_count} 个 / 音色 ${a.voice_count} 个">模型 ${a.model_count} · 音色 ${a.voice_count}</span>`
+        : "<span style='color:var(--muted)'>未同步</span>";
+      html += `<tr><td>${a.id}</td><td><div>${esc(a.email)}</div><small style='color:var(--muted)'>${esc(a.label || "")}</small></td><td>${statusTag(a.status)}</td><td>${Number(a.credits || 0).toLocaleString()}</td><td>${checkin}</td><td>${key}</td><td>${catalog}</td><td style='white-space:nowrap'>
         <button class='btn ghost small' onclick='loginAccount(${a.id})'>登录</button>
         <button class='btn ghost small' onclick='checkinAccount(${a.id})'>签到</button>
         <button class='btn ghost small' onclick='syncAccount(${a.id})'>同步</button>
@@ -153,9 +159,8 @@ async function loadAccounts() {
 
 async function loginAccount(id) {
   try {
-    const res = await api(`/accounts/${id}/login`, { method: "POST", body: "{}" });
+    await api(`/accounts/${id}/login`, { method: "POST", body: "{}" });
     toast("账户登录成功", "ok");
-    if (res.item) renderAccountRow(res.item);
     loadAccounts();
   } catch (err) {
     toast(err.message, "err");
@@ -333,18 +338,92 @@ async function loadLogs() {
   }
 }
 
-function loadRelayDefaults() {
-  const active = document.getElementById("relayAccount");
-  if (!active.value || active.value === "1") {
-    api("/accounts").then((accounts) => {
-      if (accounts[0]) active.value = String(accounts[0].id);
-    }).catch(() => {});
+function fillSelect(id, pairs, placeholder) {
+  const el = document.getElementById(id);
+  el.innerHTML = pairs.length
+    ? pairs.map(function (p) { return `<option value="${esc(p[0])}">${esc(p[1])}</option>`; }).join("")
+    : `<option value="">${esc(placeholder)}</option>`;
+}
+
+function relayBodyObject() {
+  const raw = document.getElementById("relayBody").value.trim();
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return (parsed && typeof parsed === "object") ? parsed : null;
+  } catch (e) { return null; }
+}
+
+function writeRelayBody(obj) {
+  document.getElementById("relayBody").value = JSON.stringify(obj, null, 2);
+}
+
+// The catalog is what makes the relay usable: without the account's own model
+// and voice list the user has to guess an id to put in the path.
+async function refreshRelayCatalog() {
+  const id = document.getElementById("relayAccount").value;
+  if (!id) return;
+  try {
+    const cat = await api(`/accounts/${id}/catalog`);
+    fillSelect("relayModel", (cat.models || []).map(function (m) { return [m.model_id, m.name || m.model_id]; }), "该账户尚未同步模型目录");
+    fillSelect("relayVoice", (cat.voices || []).map(function (v) { return [v.voice_id, (v.name || v.voice_id) + (v.language_code ? " · " + v.language_code : "")]; }), "该账户尚未同步音色目录");
+    if (!cat.synced_at) toast("该账户还没有同步过目录，先在账户列表点「同步」", "");
+  } catch (err) {
+    toast(err.message, "err");
   }
 }
 
+async function loadRelayDefaults(preferId) {
+  const sel = document.getElementById("relayAccount");
+  if (!relayItems.length) {
+    try { relayItems = await api("/accounts"); } catch (err) { toast(err.message, "err"); return; }
+  }
+  fillSelect("relayAccount", relayItems.map(function (a) {
+    return [String(a.id), `${a.label || a.email} · ${Number(a.credits || 0).toLocaleString()} 分 · ${a.checked_in_today ? "今日已签到" : "今日未签到"}`];
+  }), "还没有账户");
+  const wanted = String(preferId || localStorage.getItem("bb_relay_account") || sel.options[0].value || "");
+  if ([].some.call(sel.options, function (o) { return o.value === wanted; })) sel.value = wanted;
+  localStorage.setItem("bb_relay_account", sel.value);
+  await refreshRelayCatalog();
+}
+
 function useRelay(id) {
+  localStorage.setItem("bb_relay_account", String(id));
   switchView("relay");
-  document.getElementById("relayAccount").value = String(id);
+}
+
+function applyRelayPreset() {
+  const preset = document.getElementById("relayPreset").value;
+  const pathEl = document.getElementById("relayPath");
+  document.getElementById("relayMethod").value = "GET";
+  if (preset === "__tts__") {
+    document.getElementById("relayMethod").value = "POST";
+    pathEl.value = "/v1/text-to-speech/" + (document.getElementById("relayVoice").value || "{voice_id}");
+    writeRelayBody({
+      text: "示例文本，换成你要合成的内容。",
+      model_id: document.getElementById("relayModel").value,
+      language_code: "zh",
+      voice_settings: { speed: 1, volume: 1, guidance_scale: 4 },
+    });
+    return;
+  }
+  pathEl.value = preset;
+  writeRelayBody({});
+}
+
+function applyRelayModel() {
+  const modelId = document.getElementById("relayModel").value;
+  const obj = relayBodyObject();
+  if (!obj) return;
+  if (modelId) obj.model_id = modelId; else delete obj.model_id;
+  writeRelayBody(obj);
+}
+
+function applyRelayVoice() {
+  const voice = document.getElementById("relayVoice").value;
+  const pathEl = document.getElementById("relayPath");
+  if (!voice || pathEl.value.indexOf("/text-to-speech/") === -1) return;
+  pathEl.value = pathEl.value.replace(/\/text-to-speech\/[^?/]*/, "/text-to-speech/" + voice);
 }
 
 async function sendRelay() {
@@ -352,6 +431,7 @@ async function sendRelay() {
   const account = document.getElementById("relayAccount").value.trim();
   const method = document.getElementById("relayMethod").value;
   const bodyText = document.getElementById("relayBody").value;
+  const media = document.getElementById("relayMedia");
   try {
     const url = new URL(path, location.origin);
     url.searchParams.set("account_id", account);
@@ -361,6 +441,15 @@ async function sendRelay() {
       headers: { Authorization: "Bearer " + token, ...(hasBody ? { "Content-Type": "application/json" } : {}) },
       body: hasBody ? bodyText : undefined,
     });
+    const type = res.headers.get("content-type") || "";
+    if (type.indexOf("audio/") === 0) {
+      const blob = await res.blob();
+      media.innerHTML = `<audio controls src="${URL.createObjectURL(blob)}"></audio>`;
+      document.getElementById("relayResponse").value = `${res.status} ${res.statusText} · ${type} · ${(blob.size / 1024).toFixed(1)} KB`;
+      toast("音频已返回，可直接播放", "ok");
+      return;
+    }
+    media.innerHTML = "";
     const text = await res.text();
     let pretty = text;
     try { pretty = JSON.stringify(JSON.parse(text), null, 2); } catch (e) {}
@@ -393,6 +482,10 @@ document.getElementById("addAccountBtn2").addEventListener("click", showAddAccou
 document.getElementById("sendRelayBtn").addEventListener("click", sendRelay);
 document.getElementById("backupNowBtn").addEventListener("click", backupNow);
 document.getElementById("backupDashBtn").addEventListener("click", backupNow);
+document.getElementById("relayAccount").addEventListener("change", function () { loadRelayDefaults(this.value); });
+document.getElementById("relayPreset").addEventListener("change", applyRelayPreset);
+document.getElementById("relayVoice").addEventListener("change", applyRelayVoice);
+document.getElementById("relayModel").addEventListener("change", applyRelayModel);
 
 function updateClock() {
   document.getElementById("clock").textContent = new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });

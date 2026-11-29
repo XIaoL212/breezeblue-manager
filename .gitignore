@@ -1,2 +1,6 @@
 # orkestr CLI local project config
 .orkestr/
+
+__pycache__/
+*.pyc
+data/

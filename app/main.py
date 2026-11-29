@@ -190,12 +190,14 @@ def account_public(row, include_catalog: bool = False) -> Optional[dict]:
         "balance": account.get("balance") or {},
         "entitlements": account.get("entitlements") or {},
         "relay_base_url": f"{API_BASE_URL}/v1",
+        # Counts are cheap and always useful; the full catalog is opt-in so the
+        # account list payload stays small on the 512 MB container.
+        "model_count": len(models if isinstance(models, list) else []),
+        "voice_count": len(voices if isinstance(voices, list) else []),
     }
     if include_catalog:
         result["models"] = models
         result["voices"] = voices
-        result["model_count"] = len(models if isinstance(models, list) else [])
-        result["voice_count"] = len(voices if isinstance(voices, list) else [])
     return result
 
 
@@ -678,6 +680,21 @@ async def list_accounts(admin: str = Depends(get_admin)):
     with db() as conn:
         rows = conn.execute("SELECT * FROM accounts ORDER BY id").fetchall()
     return [account_public(row) for row in rows]
+
+
+@app.get("/api/accounts/{aid}/catalog")
+async def get_account_catalog(aid: int, admin: str = Depends(get_admin)):
+    """Models and voices the account can actually be called with, straight from the last sync."""
+    row = get_account_row(aid)
+    if not row:
+        raise HTTPException(404, "账户不存在")
+    return {
+        "ok": True,
+        "account_id": int(row["id"]),
+        "models": json_load(row["models_json"], []),
+        "voices": json_load(row["voices_json"], []),
+        "synced_at": str(row["last_sync_at"] or ""),
+    }
 
 
 @app.delete("/api/accounts/{aid}")

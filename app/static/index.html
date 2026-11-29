@@ -87,11 +87,25 @@
         <div class="panel-head"><h3>API 中转</h3></div>
         <div style="display:grid;gap:12px;padding:16px">
           <label style="display:block"><span>本地中转地址</span><input id="relayBase" value="/v1" readonly></label>
-          <label style="display:block"><span>账户 ID</span><input id="relayAccount" value="1"></label>
+          <div style="display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(210px,1fr))">
+            <label style="display:block"><span>账户</span><select id="relayAccount"></select></label>
+            <label style="display:block"><span>常用接口</span><select id="relayPreset">
+              <option value="/v1/balance">查询余额</option>
+              <option value="/v1/usage">用量明细</option>
+              <option value="/v1/models">模型列表</option>
+              <option value="/v1/voices">音色列表</option>
+              <option value="__tts__">语音合成</option>
+            </select></label>
+            <label style="display:block"><span>方法</span><select id="relayMethod"><option>GET</option><option>POST</option><option>PUT</option><option>PATCH</option><option>DELETE</option></select></label>
+          </div>
           <label style="display:block"><span>接口路径</span><input id="relayPath" value="/v1/balance"></label>
-          <label style="display:block"><span>方法</span><select id="relayMethod"><option>GET</option><option>POST</option><option>PUT</option><option>PATCH</option><option>DELETE</option></select></label>
+          <div style="display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(210px,1fr))">
+            <label style="display:block"><span>音色</span><select id="relayVoice"><option value="">（未同步）</option></select></label>
+            <label style="display:block"><span>模型</span><select id="relayModel"><option value="">（未同步）</option></select></label>
+          </div>
           <label style="display:block"><span>JSON Body</span><textarea id="relayBody" rows="5" style="width:100%;min-height:110px">{}</textarea></label>
           <div class="actions"><button class="btn primary" id="sendRelayBtn">发送中转请求</button></div>
+          <div id="relayMedia" style="display:grid;gap:6px"></div>
           <label style="display:block"><span>响应</span><textarea id="relayResponse" rows="10" style="width:100%;min-height:220px"></textarea></label>
         </div>
       </div>
