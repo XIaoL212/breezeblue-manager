@@ -93,7 +93,7 @@ function switchView(name) {
   const titles = {
     dash: ["概览", "账户与签到状态"],
     accounts: ["账户列表", "账户余额、签到状态、Key 与操作"],
-    voice: ["音色工坊", "上传音频克隆声音，或按描述生成新音色"],
+    voice: ["音色工坊", "上传音频或视频克隆声音，或按描述生成新音色"],
     relay: ["API 中转", "本地把 base_url 指到这里，鉴权照旧用该账户的 Key"],
     logs: ["签到日志", "最近签到记录"],
     backup: ["数据备份", "账户与签到数据定期快照到对象存储，重启后自动回灌"],
@@ -406,7 +406,7 @@ function applyVoiceMode() {
   const clone = document.getElementById("voiceMode").value === "clone";
   document.getElementById("voiceTextWrap").hidden = false;
   document.getElementById("voiceTextLabel").textContent = clone
-    ? "用克隆好的声音念这段（可选，填了就直接回传试听音频）"
+    ? "样本里说的话（可选，填在这里就让新音色念一遍）"
     : "试听文本";
   document.getElementById("voiceDescLabel").textContent = clone ? "音色描述（克隆模式可留空）" : "想要什么样的声音（必填）";
 }
@@ -426,14 +426,28 @@ async function loadVoiceWorkbench() {
 }
 
 function renderVoiceResult(data) {
-  const clips = findMediaClips(data);
+  const clips = (Array.isArray(data && data.clips) && data.clips.length)
+    ? data.clips.filter(function (c) { return c && c.audio_base_64; }).map(function (c) {
+        return { label: c.label || "试听音频", src: "data:" + (c.content_type || "audio/mpeg") + ";base64," + c.audio_base_64 };
+      })
+    : findMediaClips(data).map(function (c) { return { label: "试听音频", src: c.src }; });
   const generated = findKey(data, ["generated_voice_id", "generatedVoiceId"]);
+  const savedId = String((data && data.saved && data.saved.voice_id) || "");
   voicePreview = { data: data, generatedId: generated, clips: clips };
-  let html = generated ? `<div>已生成音色 ID：<code>${esc(generated)}</code></div>` : "<div>已拿到预览，但没找到可保存的音色 ID</div>";
-  clips.forEach(function (c) { html += `<audio controls preload="none" src="${c.src}"></audio>`; });
+  const use = savedId
+    ? ` <button class="btn ghost small" onclick='useSavedVoice(${JSON.stringify(savedId).replace(/'/g, "&#39;")})'>拿它去合成</button>`
+    : "";
+  let html = savedId
+    ? `<div>已存入你的音色库：<code>${esc(savedId)}</code>${use}</div>`
+    : generated ? `<div>已生成音色 ID：<code>${esc(generated)}</code>，试听满意再点保存</div>`
+    : "<div>已拿到预览，但没找到可保存的音色 ID</div>";
+  if (data && data.note) html += `<div style="color:var(--muted);font-size:12px">${esc(data.note)}</div>`;
+  clips.forEach(function (c) {
+    html += `<div><div style="color:var(--muted);font-size:12px">${esc(c.label)}</div><audio controls preload="none" src="${c.src}"></audio></div>`;
+  });
   html += `<label style="display:block"><span>上游原始返回</span><textarea rows="6" readonly style="width:100%;min-height:140px">${esc(shrinkJson(data))}</textarea></label>`;
   document.getElementById("voiceResult").innerHTML = html;
-  document.getElementById("voiceSaveBtn").disabled = !generated;
+  document.getElementById("voiceSaveBtn").disabled = !generated || Boolean(savedId);
 }
 
 async function runVoiceWorkbench() {
@@ -452,7 +466,10 @@ async function runVoiceWorkbench() {
     let result;
     if (mode === "clone") {
       const file = document.getElementById("voiceFile").files[0];
-      if (file.size > 5 * 1024 * 1024) throw new Error("参考音频不能超过 5 MB");
+      const isVideo = /^video\//i.test(file.type) || /\.(mp4|mov|m4v|mkv|webm|avi|wmv|flv|mpe?g|ts)$/i.test(file.name);
+      if (file.size > (isVideo ? 30 * 1024 * 1024 : 5 * 1024 * 1024)) {
+        throw new Error(isVideo ? "视频样本不能超过 30 MB" : "参考音频不能超过 5 MB");
+      }
       const form = new FormData();
       form.append("file", file, file.name);
       form.append("name", name);
@@ -470,8 +487,9 @@ async function runVoiceWorkbench() {
         description: desc, text: document.getElementById("voiceText").value, language_code: lang || "zh", preview_count: 1,
       }) });
     }
-    renderVoiceResult(result.preview || result);
-    toast("做好了，先试听，满意再保存", "ok");
+    const shown = result.preview || result;
+    renderVoiceResult(shown);
+    toast(shown && shown.saved && shown.saved.voice_id ? "克隆出的音色已存进你的音色库，直接试听" : "做好了，先试听，满意再保存", "ok");
   } catch (err) {
     toast(err.message, "err");
   } finally {
@@ -514,7 +532,13 @@ async function refreshRelayCatalog() {
   try {
     const cat = await api(`/accounts/${id}/catalog`);
     fillSelect("relayModel", (cat.models || []).map(function (m) { return [m.model_id, m.name || m.model_id]; }), "该账户尚未同步模型目录");
-    fillSelect("relayVoice", (cat.voices || []).map(function (v) { return [v.voice_id, (v.name || v.voice_id) + (v.language_code ? " · " + v.language_code : "")]; }), "该账户尚未同步音色目录");
+    // Show the voices this page produced first, and say where each one came from.
+    const shelf = function (v) { return (v.origin === "default" || v.origin === "public" || !v.is_private) ? 1 : 0; };
+    const voices = (cat.voices || []).slice().sort(function (a, b) { return shelf(a) - shelf(b); });
+    fillSelect("relayVoice", voices.map(function (v) {
+      const from = v.origin === "cloned" ? "克隆 · " : v.origin === "designed" ? "设计 · " : v.is_private ? "我的 · " : "";
+      return [v.voice_id, from + (v.name || v.voice_id) + (v.language_code ? " · " + v.language_code : "")];
+    }), "该账户尚未同步音色目录");
     if (!cat.synced_at) toast("该账户还没有同步过目录，先在账户列表点「同步」", "");
     if (pendingRelayVoice) {
       const voiceSel = document.getElementById("relayVoice");

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from dataclasses import dataclass
 from typing import Any
 
@@ -308,10 +309,13 @@ async def clone_preview(
     description: str = "",
     language_code: str = "",
     remove_background_noise: bool = True,
-    text: str = "",
-    preview_count: int = 1,
     base_url: str = DEFAULT_BASE_URL,
 ) -> dict:
+    """Hand a sample over and get a generated voice id back.
+
+    Upstream writes the demo line and picks the language itself and rejects a
+    ``text`` field outright, so the script we hear comes from them, not us.
+    """
     if not raw or len(raw) > 5 * 1024 * 1024:
         raise BreezeBlueError(
             "参考音频必须存在且不超过 5 MB",
@@ -321,10 +325,6 @@ async def clone_preview(
     data = {
         "name": name[:80],
         "description": description[:1000],
-        # With a line to speak, upstream answers back with the cloned voice saying
-        # it, which is what lets the manager page play the result immediately.
-        "text": (str(text or "").strip()[:500] or None),
-        "preview_count": str(max(1, min(3, int(preview_count or 1)))),
         "reference_language_code": language_code[:2].lower() or None,
         "remove_background_noise": str(bool(remove_background_noise)).lower(),
     }
@@ -388,12 +388,39 @@ async def save_preview(
     return response.json()
 
 
+def audio_clip(raw: bytes, content_type: str) -> dict:
+    """Package audio bytes the way the manager page plays them: base64 plus its type."""
+    return {
+        "audio_base_64": base64.b64encode(raw or b"").decode(),
+        "content_type": content_type or "audio/mpeg",
+        "bytes": len(raw or b""),
+    }
+
+
+async def fetch_preview_audio(url: str) -> dict:
+    """Pull a preview clip off the CDN so the page can play it without hotlinking."""
+    if not url:
+        return {}
+    try:
+        async with httpx.AsyncClient(timeout=90, follow_redirects=True) as client:
+            response = await client.get(str(url))
+            response.raise_for_status()
+            body = response.content
+    except httpx.HTTPError as exc:
+        raise BreezeBlueError(f"试听音频取回来失败：{exc}", status_code=502) from exc
+    clip = audio_clip(body, response.headers.get("content-type", "audio/mpeg").split(";")[0])
+    clip["url"] = str(url)
+    return clip
+
+
 async def remix_presets(
     api_key: str,
     *,
     base_url: str = DEFAULT_BASE_URL,
 ) -> dict:
     """List curated Voice Remix presets (age/gender/pitch/pacing/energy/etc.)."""
+
+
     response = await request(
         api_key,
         "GET",

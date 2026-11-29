@@ -9,6 +9,7 @@ import re
 import secrets
 import sys
 import time
+import tempfile
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -737,6 +738,43 @@ class VoiceSaveIn(BaseModel):
     description: str = ""
 
 
+VIDEO_SUFFIXES = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".wmv", ".flv", ".mpg", ".mpeg", ".ts"}
+MAX_SAMPLE_BYTES = 30 * 1024 * 1024
+
+
+def sample_is_video(filename: str, mime: str) -> bool:
+    """Upstream only accepts audio samples, so a clip has to be stripped down first."""
+    base = os.path.basename(str(filename or ""))
+    return os.path.splitext(base)[1].lower() in VIDEO_SUFFIXES or str(mime or "").lower().startswith("video/")
+
+
+async def extract_audio_from_video(raw: bytes, filename: str) -> tuple[bytes, str]:
+    """Copy the sound track out of a video file and hand back what upstream accepts."""
+    exe = os.environ.get("BREEZEBLUE_FFMPEG_PATH", "ffmpeg")
+    suffix = os.path.splitext(os.path.basename(str(filename or "")))[1].lower() or ".mp4"
+    handle, path = tempfile.mkstemp(suffix=suffix)
+    with os.fdopen(handle, "wb") as source:
+        source.write(raw)
+    try:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                exe, "-hide_banner", "-loglevel", "error", "-i", path,
+                "-vn", "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-b:a", "64k", "-f", "mp3", "pipe:1",
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            audio, stderr = await proc.communicate()
+        except FileNotFoundError:
+            raise HTTPException(501, "这个容器里没有 ffmpeg，抽不出视频音轨，请先直接上传音频")
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    if proc.returncode != 0 or not audio:
+        raise HTTPException(422, f"这个文件里没有能用的音轨：{(stderr or b'').decode('utf-8', 'replace').strip()[:160]}")
+    return audio, "audio/mpeg"
+
+
 @app.post("/api/accounts/{aid}/voice/clone")
 async def clone_voice(
     aid: int,
@@ -746,29 +784,91 @@ async def clone_voice(
     language_code: str = Form(""),
     remove_background_noise: bool = Form(True),
     text: str = Form(""),
+    save: bool = Form(True),
     admin: str = Depends(get_admin),
 ):
-    """Upload a sample here and get a cloned voice back; the file goes straight upstream."""
+    """Clone a voice from a sample, save it, and hand back audio you can actually play.
+
+    The developer API hands back nothing but a generated voice id: upstream writes the
+    demo line itself and never tells us what the sample said, so we save the voice here
+    and return both its own preview clip and a clip read in the caller's own words.
+    """
     row = get_account_row(aid)
     if not row:
         raise HTTPException(404, "账户不存在")
     raw = await file.read()
+    if len(raw) > MAX_SAMPLE_BYTES:
+        raise HTTPException(422, "样本文件超过 30 MB，请先截短")
+    is_video = sample_is_video(file.filename, file.content_type)
+    source_kind = "视频" if is_video else "音频"
+    if is_video:
+        raw, mime = await extract_audio_from_video(raw, file.filename)
+    else:
+        mime = file.content_type or "application/octet-stream"
+    base_url = str(row["base_url"] or API_BASE_URL)
     try:
         preview = await breezeblue.clone_preview(
             str(row["api_key"]),
             filename=file.filename or "reference.mp3",
             raw=raw,
-            mime=file.content_type or "application/octet-stream",
+            mime=mime,
             name=name,
             description=description,
             language_code=language_code,
             remove_background_noise=bool(remove_background_noise),
-            text=text,
-            base_url=str(row["base_url"] or API_BASE_URL),
+            base_url=base_url,
         )
     except breezeblue.BreezeBlueError as exc:
         raise HTTPException(exc.status_code if 400 <= exc.status_code < 500 else 502, str(exc))
-    return {"ok": True, "preview": preview}
+    preview = preview if isinstance(preview, dict) else {"value": preview}
+    generated_id = str(preview.get("generated_voice_id") or "")
+    saved: dict[str, Any] = {}
+    clips: list[dict[str, Any]] = []
+    if save and generated_id:
+        try:
+            saved = await breezeblue.save_preview(
+                str(row["api_key"]),
+                generated_voice_id=generated_id,
+                name=name or f"{source_kind}克隆音色",
+                language_code=language_code or "zh",
+                description=description,
+                base_url=base_url,
+            ) or {}
+        except breezeblue.BreezeBlueError as exc:
+            raise HTTPException(exc.status_code if 400 <= exc.status_code < 500 else 502, str(exc))
+        saved = saved if isinstance(saved, dict) else {"value": saved}
+        clip = await breezeblue.fetch_preview_audio(str(saved.get("preview_url") or ""))
+        if clip:
+            clips.append({"label": f"上游自动生成的试听（{source_kind}样本克隆出来的声音）", **clip})
+        if str(text or "").strip():
+            try:
+                spoken = await breezeblue.synthesize(
+                    str(row["api_key"]),
+                    voice_id=str(saved.get("voice_id") or ""),
+                    text=text,
+                    language_code=language_code or "zh",
+                    base_url=base_url,
+                )
+                clips.append({"label": "用你填的那段文本念的", **breezeblue.audio_clip(spoken["audio"], spoken["content_type"])})
+            except breezeblue.BreezeBlueError as exc:
+                raise HTTPException(exc.status_code if 400 <= exc.status_code < 500 else 502, str(exc))
+    try:
+        await breezeblue_sync_account(int(row["id"]))
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "preview": {
+            **preview,
+            "saved": saved,
+            "clips": clips,
+            "sample_kind": source_kind,
+            "note": (
+                f"上游克隆接口只回一个音色 ID，试听是保存后由上游自己写词生成的；"
+                f"它不告诉采样里说了什么，想听原文就把原文填到文本框里。"
+            ),
+        },
+    }
 
 
 @app.post("/api/accounts/{aid}/voice/design")
