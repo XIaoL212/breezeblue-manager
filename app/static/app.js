@@ -93,7 +93,7 @@ function switchView(name) {
   const titles = {
     dash: ["概览", "账户与签到状态"],
     accounts: ["账户列表", "账户余额、签到状态、Key 与操作"],
-    relay: ["API 中转", "使用账户 Key 通过本平台调用 BreezeBlue"],
+    relay: ["API 中转", "本地把 base_url 指到这里，鉴权照旧用该账户的 Key"],
     logs: ["签到日志", "最近签到记录"],
     backup: ["数据备份", "账户与签到数据定期快照到对象存储，重启后自动回灌"],
   };
@@ -384,6 +384,7 @@ async function loadRelayDefaults(preferId) {
   const wanted = String(preferId || localStorage.getItem("bb_relay_account") || sel.options[0].value || "");
   if ([].some.call(sel.options, function (o) { return o.value === wanted; })) sel.value = wanted;
   localStorage.setItem("bb_relay_account", sel.value);
+  updateRelaySnippet();
   await refreshRelayCatalog();
 }
 
@@ -405,10 +406,12 @@ function applyRelayPreset() {
       language_code: "zh",
       voice_settings: { speed: 1, volume: 1, guidance_scale: 4 },
     });
+    updateRelaySnippet();
     return;
   }
   pathEl.value = preset;
   writeRelayBody({});
+  updateRelaySnippet();
 }
 
 function applyRelayModel() {
@@ -417,6 +420,7 @@ function applyRelayModel() {
   if (!obj) return;
   if (modelId) obj.model_id = modelId; else delete obj.model_id;
   writeRelayBody(obj);
+  updateRelaySnippet();
 }
 
 function applyRelayVoice() {
@@ -424,6 +428,28 @@ function applyRelayVoice() {
   const pathEl = document.getElementById("relayPath");
   if (!voice || pathEl.value.indexOf("/text-to-speech/") === -1) return;
   pathEl.value = pathEl.value.replace(/\/text-to-speech\/[^?/]*/, "/text-to-speech/" + voice);
+  updateRelaySnippet();
+}
+
+// The point of the relay is that a local machine points its usual SDK here, so
+// the panel has to hand over a line the user can paste as-is.
+function updateRelaySnippet() {
+  const path = document.getElementById("relayPath").value.trim() || "/v1/balance";
+  const method = document.getElementById("relayMethod").value;
+  const raw = document.getElementById("relayBody").value.trim();
+  const id = document.getElementById("relayAccount").value;
+  const item = relayItems.find(function (a) { return String(a.id) === String(id); }) || {};
+  const hasBody = ["POST", "PUT", "PATCH"].includes(method);
+  const body = raw.replace(/\n\s+/g, " ").replace(/\s+/g, " ").trim();
+  const parts = [`curl -X ${method} "${location.origin}${path}"`];
+  parts.push(`  -H "xi-api-key: ${item.api_key_masked || "<该账户的 BreezeBlue Key>"}"`);
+  if (hasBody) {
+    parts.push('  -H "Content-Type: application/json"');
+    parts.push(`  -d '${(body && body !== "{}") ? body : "{}"}'`);
+  }
+  const curl = parts.map(function (p, i) { return i === parts.length - 1 ? p : p + " \\\\"; }).join("\n");
+  document.getElementById("relaySnippet").value =
+    `# SDK 也一样：base_url = ${location.origin}/v1 ，api_key 用该账户的 Key\n` + curl;
 }
 
 async function sendRelay() {
@@ -486,6 +512,20 @@ document.getElementById("relayAccount").addEventListener("change", function () {
 document.getElementById("relayPreset").addEventListener("change", applyRelayPreset);
 document.getElementById("relayVoice").addEventListener("change", applyRelayVoice);
 document.getElementById("relayModel").addEventListener("change", applyRelayModel);
+document.getElementById("relayMethod").addEventListener("change", updateRelaySnippet);
+document.getElementById("relayPath").addEventListener("input", updateRelaySnippet);
+document.getElementById("relayBody").addEventListener("input", updateRelaySnippet);
+document.getElementById("copySnippetBtn").addEventListener("click", async function () {
+  const el = document.getElementById("relaySnippet");
+  try {
+    await navigator.clipboard.writeText(el.value);
+    toast("示例已复制", "ok");
+  } catch (e) {
+    el.select();
+    document.execCommand("copy");
+    toast("示例已复制", "ok");
+  }
+});
 
 function updateClock() {
   document.getElementById("clock").textContent = new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });

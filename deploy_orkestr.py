@@ -120,7 +120,7 @@ def confirm_reachable(retries: int = 5) -> None:
         if status == 200:
             print(f"线上已是新版本并且可访问：{APP_URL}")
             return
-        print(f"  外部访问还是 HTTP {status}，{attempt + 2}/{retries} 重试（节点路由/DNS 可能还在收敛）...", flush=True)
+        print(f"  外部访问还是 HTTP {status}，第 {attempt + 1}/{retries} 次重试（节点路由/DNS 可能还在收敛）...", flush=True)
         time.sleep(8)
     print("部署已完成，但外部访问仍未通。跑 check_live.py 会指出是本机 DNS 还是容器问题。")
 

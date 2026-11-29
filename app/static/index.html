@@ -86,7 +86,7 @@
       <div class="panel">
         <div class="panel-head"><h3>API 中转</h3></div>
         <div style="display:grid;gap:12px;padding:16px">
-          <label style="display:block"><span>本地中转地址</span><input id="relayBase" value="/v1" readonly></label>
+          <p style="color:var(--muted);font-size:13px;margin:0">本地只要把 base_url 换成下面这个地址，鉴权照旧用该账户自己的 BreezeBlue Key，请求会被原样转发到 BreezeBlue，计费也走那个账户。</p>
           <div style="display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(210px,1fr))">
             <label style="display:block"><span>账户</span><select id="relayAccount"></select></label>
             <label style="display:block"><span>常用接口</span><select id="relayPreset">
@@ -104,7 +104,8 @@
             <label style="display:block"><span>模型</span><select id="relayModel"><option value="">（未同步）</option></select></label>
           </div>
           <label style="display:block"><span>JSON Body</span><textarea id="relayBody" rows="5" style="width:100%;min-height:110px">{}</textarea></label>
-          <div class="actions"><button class="btn primary" id="sendRelayBtn">发送中转请求</button></div>
+          <label style="display:block"><span>本地调用示例（跟着上面的选择实时变）</span><textarea id="relaySnippet" rows="7" readonly style="width:100%;min-height:150px;font-family:ui-monospace,monospace"></textarea></label>
+          <div class="actions"><button class="btn primary" id="sendRelayBtn">发送中转请求</button><button class="btn ghost small" id="copySnippetBtn">复制示例</button></div>
           <div id="relayMedia" style="display:grid;gap:6px"></div>
           <label style="display:block"><span>响应</span><textarea id="relayResponse" rows="10" style="width:100%;min-height:220px"></textarea></label>
         </div>

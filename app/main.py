@@ -820,7 +820,31 @@ async def s3_list_snapshots() -> list:
     return sorted(listed, key=lambda item: item["key"])[-10:][::-1]
 
 
-def resolve_relay_account(request: Request):
+def relay_caller(request: Request) -> dict:
+    """Relay callers are either a signed-in admin or one of the accounts itself.
+
+    Accepting the account's own BreezeBlue key is what makes "call it from my own
+    machine" work: local tools keep sending xi-api-key and only change base_url.
+    """
+    bearer = str(request.headers.get("Authorization") or "").replace("Bearer ", "").strip()
+    credential = str(request.headers.get("xi-api-key") or "").strip() or bearer
+    if not credential:
+        raise HTTPException(401, "缺少凭证：带上门户给的 /v1 地址对应的 BreezeBlue Key")
+    with db() as conn:
+        session = conn.execute("SELECT username FROM sessions WHERE token=? AND expires_at>?", (credential, time.time())).fetchone()
+    if session:
+        return {"kind": "session", "account": None}
+    with db() as conn:
+        account = conn.execute("SELECT * FROM accounts WHERE api_key=? AND enabled=1", (credential,)).fetchone()
+    if account:
+        return {"kind": "account", "account": account}
+    raise HTTPException(401, "凭证无效：既不是后台会话，也不是某个已添加账户的 Key")
+
+
+def resolve_relay_account(request: Request, caller: dict):
+    """A key holder is locked to its own account; only the admin picks by account_id."""
+    if caller["kind"] == "account":
+        return caller["account"]
     value = request.headers.get("X-BreezeBlue-Account") or request.query_params.get("account_id") or ""
     if value:
         row = get_account_row(int(value))
@@ -837,8 +861,8 @@ def resolve_relay_account(request: Request):
 
 
 @app.api_route("/v1/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
-async def relay_v1(rest: str, request: Request, admin: str = Depends(get_admin)):
-    row = resolve_relay_account(request)
+async def relay_v1(rest: str, request: Request):
+    row = resolve_relay_account(request, relay_caller(request))
     if not row["api_key"]:
         try:
             await breezeblue_auto_login(int(row["id"]), create_key=True)
