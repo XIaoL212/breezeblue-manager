@@ -404,7 +404,10 @@ function shrinkJson(data) {
 
 function applyVoiceMode() {
   const clone = document.getElementById("voiceMode").value === "clone";
-  document.getElementById("voiceTextWrap").hidden = clone;
+  document.getElementById("voiceTextWrap").hidden = false;
+  document.getElementById("voiceTextLabel").textContent = clone
+    ? "用克隆好的声音念这段（可选，填了就直接回传试听音频）"
+    : "试听文本";
   document.getElementById("voiceDescLabel").textContent = clone ? "音色描述（克隆模式可留空）" : "想要什么样的声音（必填）";
 }
 
@@ -454,6 +457,7 @@ async function runVoiceWorkbench() {
       form.append("file", file, file.name);
       form.append("name", name);
       form.append("description", desc);
+      form.append("text", document.getElementById("voiceText").value.trim());
       if (lang) form.append("language_code", lang);
       const res = await fetch(`/api/accounts/${id}/voice/clone`, { method: "POST", headers: { Authorization: "Bearer " + token }, body: form });
       const text = await res.text();

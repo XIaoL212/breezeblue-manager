@@ -745,6 +745,7 @@ async def clone_voice(
     description: str = Form(""),
     language_code: str = Form(""),
     remove_background_noise: bool = Form(True),
+    text: str = Form(""),
     admin: str = Depends(get_admin),
 ):
     """Upload a sample here and get a cloned voice back; the file goes straight upstream."""
@@ -762,6 +763,7 @@ async def clone_voice(
             description=description,
             language_code=language_code,
             remove_background_noise=bool(remove_background_noise),
+            text=text,
             base_url=str(row["base_url"] or API_BASE_URL),
         )
     except breezeblue.BreezeBlueError as exc:

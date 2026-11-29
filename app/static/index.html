@@ -124,7 +124,7 @@
           </div>
           <label style="display:block"><span>音色名称</span><input id="voiceName" placeholder="给我的音色起个名字"></label>
           <label style="display:block"><span id="voiceDescLabel">音色描述（克隆模式可留空）</span><textarea id="voiceDesc" rows="2" style="width:100%;min-height:60px"></textarea></label>
-          <label style="display:block" id="voiceTextWrap"><span>试听文本</span><textarea id="voiceText" rows="2" style="width:100%;min-height:60px">用这段文字听听做出来的声音。</textarea></label>
+          <label style="display:block" id="voiceTextWrap"><span id="voiceTextLabel">试听文本</span><textarea id="voiceText" rows="2" style="width:100%;min-height:60px">用这段文字听听做出来的声音。</textarea></label>
           <label style="display:block"><span>参考音频（≤5MB）</span><input type="file" id="voiceFile" accept="audio/*,.wav,.mp3,.m4a,.ogg,.flac"></label>
           <div class="actions"><button class="btn primary" id="voiceRunBtn">开始处理</button><button class="btn ghost" id="voiceSaveBtn" disabled>保存为我的音色</button></div>
           <div id="voiceResult" style="display:grid;gap:8px"></div>

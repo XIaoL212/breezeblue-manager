@@ -308,6 +308,8 @@ async def clone_preview(
     description: str = "",
     language_code: str = "",
     remove_background_noise: bool = True,
+    text: str = "",
+    preview_count: int = 1,
     base_url: str = DEFAULT_BASE_URL,
 ) -> dict:
     if not raw or len(raw) > 5 * 1024 * 1024:
@@ -319,6 +321,10 @@ async def clone_preview(
     data = {
         "name": name[:80],
         "description": description[:1000],
+        # With a line to speak, upstream answers back with the cloned voice saying
+        # it, which is what lets the manager page play the result immediately.
+        "text": (str(text or "").strip()[:500] or None),
+        "preview_count": str(max(1, min(3, int(preview_count or 1)))),
         "reference_language_code": language_code[:2].lower() or None,
         "remove_background_noise": str(bool(remove_background_noise)).lower(),
     }
