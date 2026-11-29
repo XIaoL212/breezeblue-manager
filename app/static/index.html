@@ -85,7 +85,7 @@
 
     <section id="view-relay" class="view">
       <div class="panel">
-        <div class="panel-head"><h3>API 中转</h3><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span style="color:var(--muted);font-size:12px">调用地址</span><code id="relayBase" style="font-size:13px"></code><button class="btn ghost small" id="copyBaseBtn">复制地址</button></div></div>
+        <div class="panel-head"><h3>API 中转</h3><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span style="color:var(--muted);font-size:12px">调用地址</span><code id="relayBase" title="点一下就复制" style="font-size:13px;cursor:pointer;padding:3px 8px;border:1px solid var(--border);border-radius:6px"></code></div></div>
         <div style="display:grid;gap:12px;padding:16px">
           <p style="color:var(--muted);font-size:13px;margin:0">本地只要把 base_url 换成下面这个地址，鉴权照旧用该账户自己的 BreezeBlue Key，请求会被原样转发到 BreezeBlue，计费也走那个账户。</p>
           <div style="display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(210px,1fr))">

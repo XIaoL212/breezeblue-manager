@@ -731,8 +731,10 @@ document.getElementById("copySnippetBtn").addEventListener("click", async functi
   }
 });
 
-document.getElementById("copyBaseBtn").addEventListener("click", async function () {
-  const el = document.getElementById("relayBase");
+// The header address is the one thing a local machine has to copy, so clicking it
+// anywhere on the chip copies it.
+document.getElementById("relayBase").addEventListener("click", async function (e) {
+  const el = e.currentTarget;
   const box = document.createElement("textarea");
   box.value = el.textContent;
   document.body.appendChild(box);
@@ -743,7 +745,7 @@ document.getElementById("copyBaseBtn").addEventListener("click", async function 
     document.execCommand("copy");
   }
   box.remove();
-  toast("调用地址已复制，本地把 base_url 填它就行", "ok");
+  toast("已复制，本地把 base_url 填成它就等于走我们中转", "ok");
 });
 
 function updateClock() {
