@@ -92,9 +92,10 @@ function switchView(name) {
   document.querySelectorAll(".view").forEach(function (v) { v.classList.toggle("active", v.id === "view-" + name); });
   const titles = {
     dash: ["概览", "账户与签到状态"],
-    accounts: ["账户列表", "账户余额、签到状态、Key 与操作"],
+    accounts: ["账户列表", "按渠道分开管理账户与 Key"],
     voice: ["音色工坊", "上传音频或视频克隆声音，或按描述生成新音色"],
     relay: ["API 中转", "本地把 base_url 指到这里，鉴权照旧用该账户的 Key"],
+    keys: ["中转密钥", "本后台发出去的 Key：限定渠道、模型和额度"],
     logs: ["签到日志", "最近签到记录"],
     backup: ["数据备份", "账户与签到数据定期快照到对象存储，重启后自动回灌"],
   };
@@ -104,6 +105,7 @@ function switchView(name) {
   if (name === "accounts") loadAccounts();
   if (name === "logs") loadLogs();
   if (name === "relay") loadRelayDefaults();
+  if (name === "keys") loadKeys();
   if (name === "voice") loadVoiceWorkbench();
   if (name === "backup") loadBackup();
 }
@@ -128,47 +130,253 @@ function statusTag(status) {
 
 let relayItems = [];
 
+// Which channel the table is showing. The tabs above it are built from whatever
+// platforms actually have a row, so adding a site adds a tab by itself.
+let channel = localStorage.getItem("bb_channel") || "all";
+
 // A relay-only row is an upstream we forward to, not an account we sign in to, so
 // it has no credits, no daily reward and no login button.
 const PLATFORM_LABELS = { breezeblue: "BreezeBlue", tokenharbor: "Token Harbor", custom: "自定义上游" };
+const CHANNEL_URLS = { tokenharbor: "https://tokenharbor.ai/v1" };
+
+// Keys this back office issues itself: a channel list, a model list, and ceilings.
+let keyItems = [];
+let keyPresets = [];
+let keyCatalog = [];
+
+function fmtNum(n) { return Number(n || 0).toLocaleString(); }
+
+function quotaText(k) {
+  const bits = [];
+  if (k.daily_token_limit) bits.push(`${fmtNum(k.daily_token_limit)} Token/日`);
+  if (k.weekly_token_limit) bits.push(`${fmtNum(k.weekly_token_limit)} Token/周`);
+  if (k.daily_request_limit) bits.push(`${fmtNum(k.daily_request_limit)} 次/日`);
+  return bits.length ? bits.join("，") : "不限量";
+}
+
+function keyModelsFor(p) {
+  const out = [];
+  (keyCatalog || []).forEach(function (a) {
+    if (p && (a.platform || "breezeblue") !== p) return;
+    (a.models || []).forEach(function (m) {
+      const id = m.model_id || m.id;
+      if (id && !out.some(function (x) { return x[0] === id; })) {
+        out.push([id, (m.name || id) + " · " + (PLATFORM_LABELS[a.platform || "breezeblue"] || a.platform)]);
+      }
+    });
+  });
+  return out;
+}
+
+function renderKeyTable() {
+  const head = ["名称", "限定渠道", "限定模型", "额度", "RPM", "今日", "本周", "状态", "操作"];
+  const el = document.getElementById("keyTable");
+  if (!keyItems.length) {
+    el.innerHTML = `<tr><td colspan='${head.length}' style='text-align:center;color:var(--muted);padding:30px'>还没有中转 Key</td></tr>`;
+    return;
+  }
+  let html = "<thead><tr>" + head.map(function (h) { return `<th>${h}</th>`; }).join("") + "</tr></thead><tbody>";
+  for (const k of keyItems) {
+    const chans = (k.platforms || []).map(function (p) { return PLATFORM_LABELS[p] || p; }).join("、") || "全部渠道";
+    const models = k.allowed_models || [];
+    const modelText = models.length
+      ? `<span title="${esc(models.join(", "))}">${esc(models[0])}${models.length > 1 ? ` 等 ${models.length} 个` : ""}</span>`
+      : "全部模型";
+    const u = k.usage || {};
+    html += `<tr><td><div>${esc(k.name)}</div><small style='color:var(--muted)'>${esc(k.key_masked || "")}</small></td>`
+      + `<td>${esc(chans)}</td><td>${modelText}</td><td>${esc(quotaText(k))}</td>`
+      + `<td>${k.rpm_limit ? esc(String(k.rpm_limit)) + "/分" : "不限"}</td>`
+      + `<td>${fmtNum(u.today_requests)} 次<br><small style='color:var(--muted)'>${fmtNum(u.today_tokens)} Token</small></td>`
+      + `<td>${fmtNum(u.week_requests)} 次<br><small style='color:var(--muted)'>${fmtNum(u.week_tokens)} Token</small></td>`
+      + `<td>${k.enabled ? '<span class="tag success">启用</span>' : '<span class="tag">停用</span>'}</td>`
+      + `<td style='white-space:nowrap'><button class='btn ghost small' onclick='toggleKey(${k.id}, ${k.enabled ? 0 : 1})'>${k.enabled ? "停用" : "启用"}</button>`
+      + ` <button class='btn ghost small' onclick='showKeyFull(${k.id})'>看 Key</button>`
+      + ` <button class='btn danger small' onclick='deleteKey(${k.id})'>删</button></td></tr>`;
+  }
+  el.innerHTML = html + "</tbody>";
+}
+
+async function loadKeys() {
+  try {
+    document.getElementById("keyBase").textContent = location.origin + "/v1";
+    const data = await api("/relay-keys");
+    keyItems = data.items || [];
+    keyPresets = data.presets || [];
+    keyCatalog = await api("/accounts?catalog=1");
+    renderKeyTable();
+  } catch (err) {
+    toast(err.message, "err");
+  }
+}
+
+function showKeyFull(id) {
+  const k = keyItems.find(function (x) { return x.id === id; }) || {};
+  toast("历史 Key 只能看到打码的：" + (k.key_masked || ""), "");
+}
+
+async function toggleKey(id, on) {
+  try {
+    await api(`/relay-keys/${id}`, { method: "PUT", body: JSON.stringify({ enabled: !!on }) });
+    toast(on ? "已启用" : "已停用", "ok");
+    loadKeys();
+  } catch (err) { toast(err.message, "err"); }
+}
+
+async function deleteKey(id) {
+  if (!confirm("确定删除这把 Key？用它发的请求会立刻失效。")) return;
+  try {
+    await api(`/relay-keys/${id}`, { method: "DELETE" });
+    toast("已删除", "ok");
+    loadKeys();
+  } catch (err) { toast(err.message, "err"); }
+}
+
+function showAddKeyModal() {
+  const channels = keyCatalog.length
+    ? Object.keys(PLATFORM_LABELS).filter(function (p) {
+        return keyCatalog.some(function (a) { return (a.platform || "breezeblue") === p; });
+      }).map(function (p) { return [p, PLATFORM_LABELS[p]]; })
+    : [];
+  const modal = document.getElementById("modal");
+  modal.classList.remove("hidden");
+  document.getElementById("modalBox").innerHTML =
+    "<h3>新建中转 Key</h3>" +
+    "<form id='addKeyForm'>" +
+    "<label><span>名称</span><input id='keyName' placeholder='给这把 Key 起个名字'></label>" +
+    "<label><span>限定渠道</span><select id='keyPlatform'></select></label>" +
+    "<label><span>允许的模型（不选＝全部）</span><select id='keyModels' multiple size='4'></select></label>" +
+    "<label><span>额度预设</span><select id='keyPreset'></select></label>" +
+    "<div class='hint' id='keyPresetHint'></div>" +
+    "<div style='display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))'>" +
+    "<label style='display:block'><span>每日请求数</span><input id='keyReq' type='number' value='0'></label>" +
+    "<label style='display:block'><span>每日 Token</span><input id='keyTok' type='number' value='0'></label>" +
+    "<label style='display:block'><span>每分钟请求</span><input id='keyRpm' type='number' value='0'></label>" +
+    "</div>" +
+    "<div class='actions'><button class='btn ghost' type='button' onclick='closeModal()'>取消</button>" +
+    " <button class='btn primary' type='submit'>建 Key</button></div>" +
+    "</form>";
+  fillSelect("keyPlatform", [["", "全部渠道"]].concat(channels), "全部渠道");
+  fillSelect("keyPreset", [["custom", "自定义"]].concat(keyPresets.map(function (p) { return [p.id, p.label]; })), "自定义");
+  refillKeyPreset();
+  refillKeyModels();
+  document.getElementById("keyPreset").addEventListener("change", refillKeyPreset);
+  document.getElementById("keyPlatform").addEventListener("change", refillKeyModels);
+  document.getElementById("addKeyForm").addEventListener("submit", async function (e) {
+    e.preventDefault();
+    const chosen = [].map.call(document.getElementById("keyModels").selectedOptions, function (o) { return o.value; });
+    const one = document.getElementById("keyPlatform").value;
+    try {
+      const res = await api("/relay-keys", {
+        method: "POST",
+        body: JSON.stringify({
+          name: document.getElementById("keyName").value.trim(),
+          platforms: one ? [one] : [],
+          allowed_models: chosen,
+          quota_preset: document.getElementById("keyPreset").value,
+          rpm_limit: Number(document.getElementById("keyRpm").value || 0),
+          daily_request_limit: Number(document.getElementById("keyReq").value || 0),
+          daily_token_limit: Number(document.getElementById("keyTok").value || 0),
+        }),
+      });
+      closeModal();
+      showCreatedKey(res);
+      loadKeys();
+    } catch (err) { toast(err.message, "err"); }
+  });
+}
+
+function refillKeyModels() {
+  fillSelect("keyModels", keyModelsFor(document.getElementById("keyPlatform").value), "这个渠道还没同步出模型");
+}
+
+function refillKeyPreset() {
+  const sel = document.getElementById("keyPreset");
+  const preset = keyPresets.find(function (p) { return p.id === sel.value; });
+  document.getElementById("keyPresetHint").textContent = preset
+    ? `不填就是这套：${preset.limits[0] ? fmtNum(preset.limits[0]) + " Token/日" : "Token 不限"}，${preset.limits[2] ? fmtNum(preset.limits[2]) + " 次/日" : "次数不限"}。填了数字以你填的为准。`
+    : "自己定上限，0 就是不限。";
+}
+
+function showCreatedKey(res) {
+  const modal = document.getElementById("modal");
+  modal.classList.remove("hidden");
+  const it = res.item || {};
+  document.getElementById("modalBox").innerHTML =
+    "<h3>Key 建好了，只显示这一次</h3>" +
+    `<label><span>Key</span><input id='newKeyValue' value="${esc(res.key || "")}" readonly></label>` +
+    `<label><span>base_url</span><input value="${esc(res.base_url || (location.origin + '/v1'))}" readonly></label>` +
+    `<p style='color:var(--muted);font-size:12.5px'>渠道 ${esc((it.platforms || []).map(function (p) { return PLATFORM_LABELS[p] || p; }).join("、") || "全部")} · 模型 ${(it.allowed_models || []).length ? (it.allowed_models.length + " 个") : "全部"} · 额度 ${esc(quotaText(it))}</p>` +
+    "<div class='actions'><button class='btn ghost' onclick='closeModal()'>关闭</button>" +
+    " <button class='btn primary' onclick=\"copyText(document.getElementById('newKeyValue').value, 'Key 已复制')\">复制</button></div>";
+}
 
 function platformTag(a) {
   const label = PLATFORM_LABELS[a.platform] || a.platform || "";
-  if (!a.relay_only || label === "BreezeBlue") return "";
+  if (!a.relay_only || channel === (a.platform || "breezeblue")) return "";
   return ` <span class="tag">${esc(label)}</span>`;
+}
+
+function renderChannels() {
+  const counts = {};
+  relayItems.forEach(function (a) { const p = a.platform || "breezeblue"; counts[p] = (counts[p] || 0) + 1; });
+  const tabs = [["all", "全部", relayItems.length]].concat(Object.keys(PLATFORM_LABELS)
+    .filter(function (p) { return counts[p]; })
+    .map(function (p) { return [p, PLATFORM_LABELS[p], counts[p]]; }));
+  document.getElementById("channelTabs").innerHTML = tabs.map(function (t) {
+    return `<button class="seg${channel === t[0] ? " active" : ""}" onclick="setChannel('${t[0]}')">${esc(t[1])}<b>${t[2]}</b></button>`;
+  }).join("");
+  const one = channel !== "all" && channel !== "breezeblue";
+  document.getElementById("addAccountBtn2").textContent = one ? "+ 添加 Key" : "+ 添加账户";
+  document.getElementById("accountsPanelTitle").textContent = channel === "all" ? "账户列表" : PLATFORM_LABELS[channel];
+}
+
+function setChannel(name) {
+  channel = name;
+  localStorage.setItem("bb_channel", name);
+  renderChannels();
+  loadAccounts();
 }
 
 async function loadAccounts() {
   try {
-    const accounts = await api("/accounts");
-    relayItems = accounts;
-    if (!accounts.length) {
-      document.getElementById("accountTable").innerHTML = "<tr><td colspan='8' style='text-align:center;color:var(--muted);padding:30px'>暂无账户</td></tr>";
+    relayItems = await api("/accounts");
+    renderChannels();
+    const rows = relayItems.filter(function (a) { return channel === "all" || (a.platform || "breezeblue") === channel; });
+    // A single relay channel has nothing to sign in to, so those columns drop out.
+    const wide = channel === "all" || channel === "breezeblue";
+    const head = ["ID", wide ? "账户" : "上游", "状态"]
+      .concat(wide ? ["积分", "今日签到"] : [])
+      .concat([wide ? "API Key" : "Key", wide ? "可调用目录" : "可中转模型", "操作"]);
+    if (!rows.length) {
+      document.getElementById("accountTable").innerHTML = `<tr><td colspan='${head.length}' style='text-align:center;color:var(--muted);padding:30px'>这个渠道还没有添加${wide ? "账户" : "上游"}</td></tr>`;
       return;
     }
-    let html = "<thead><tr><th>ID</th><th>账户</th><th>状态</th><th>积分</th><th>今日签到</th><th>API Key</th><th>可调用目录</th><th>操作</th></tr></thead><tbody>";
-    for (const a of accounts) {
+    let html = "<thead><tr>" + head.map(function (h) { return `<th>${h}</th>`; }).join("") + "</tr></thead><tbody>";
+    for (const a of rows) {
+      const relay = !!a.relay_only;
       const checkin = a.checked_in_today ? '<span class="tag success">已签到</span>' : '<span class="tag danger">未签到</span>';
       const key = a.has_api_key ? `<span title="${esc(a.api_key_masked)}">${esc(a.api_key_masked || "已创建")}</span>` : "<span style='color:var(--muted)'>未创建</span>";
       const catalog = (a.model_count || a.voice_count)
         ? `<span title="模型 ${a.model_count} 个 / 音色 ${a.voice_count} 个">模型 ${a.model_count} · 音色 ${a.voice_count}</span>`
         : "<span style='color:var(--muted)'>未同步</span>";
-      const relay = !!a.relay_only;
       const who = relay
         ? `<div>${esc(a.label || "")}</div><small style='color:var(--muted)'>${esc(a.base_url || "")}</small>`
         : `<div>${esc(a.email)}</div><small style='color:var(--muted)'>${esc(a.label || "")}</small>`;
       const na = "<span style='color:var(--muted)'>不适用</span>";
-      html += `<tr><td>${a.id}</td><td>${who}${platformTag(a)}</td><td>${statusTag(a.status)}</td><td>${relay ? na : Number(a.credits || 0).toLocaleString()}</td><td>${relay ? na : checkin}</td><td>${key}</td><td>${relay ? `可中转模型 ${a.model_count} 个` : catalog}</td><td style='white-space:nowrap'>
-        ${relay ? "" : `<button class='btn ghost small' onclick='loginAccount(${a.id})'>登录</button>`}
-        ${relay ? "" : `<button class='btn ghost small' onclick='checkinAccount(${a.id})'>签到</button>`}
-        ${relay ? "" : `<button class='btn ghost small' onclick='createKey(${a.id})'>Key</button>`}
-        <button class='btn ghost small' onclick='syncAccount(${a.id})'>同步</button>
-        <button class='btn ghost small' onclick='useRelay(${a.id})'>中转</button>
-        <button class='btn danger small' onclick='deleteAccount(${a.id})'>删</button>
-      </td></tr>`;
+      const tools = [
+        relay ? "" : `<button class='btn ghost small' onclick='loginAccount(${a.id})'>登录</button>`,
+        relay ? "" : `<button class='btn ghost small' onclick='checkinAccount(${a.id})'>签到</button>`,
+        relay ? "" : `<button class='btn ghost small' onclick='createKey(${a.id})'>Key</button>`,
+        `<button class='btn ghost small' onclick='syncAccount(${a.id})'>同步</button>`,
+        `<button class='btn ghost small' onclick='useRelay(${a.id})'>中转</button>`,
+        `<button class='btn danger small' onclick='deleteAccount(${a.id})'>删</button>`,
+      ].join(" ");
+      const cells = [a.id, `${who}${platformTag(a)}`, statusTag(a.status)];
+      if (wide) cells.push(relay ? na : Number(a.credits || 0).toLocaleString(), relay ? na : checkin);
+      cells.push(key, relay ? `模型 ${a.model_count} 个` : catalog, `<span style='white-space:nowrap'>${tools}</span>`);
+      html += `<tr>${cells.map(function (c) { return `<td>${c}</td>`; }).join("")}</tr>`;
     }
-    html += "</tbody>";
-    document.getElementById("accountTable").innerHTML = html;
+    document.getElementById("accountTable").innerHTML = html + "</tbody>";
   } catch (err) {
     toast(err.message, "err");
   }
@@ -188,8 +396,13 @@ async function checkinAccount(id) {
   try {
     const result = await api(`/accounts/${id}/checkin`, { method: "POST", body: "{}" });
     const earned = Number(result.credits_earned || 0);
-    toast(result.already_claimed ? "今日已签到，无需重复领取" : `签到成功，当前积分 ${Number(result.credits || 0).toLocaleString()}`, result.already_claimed ? "" : "ok");
-    if (earned) toast(`获得 ${earned} 积分`, "ok");
+    // The upstream still reports the reward it paid earlier; do not present that as
+    // a fresh win when the day was already claimed.
+    if (result.already_claimed) {
+      toast(`今日已签到，当前积分 ${Number(result.credits || 0).toLocaleString()}`, "");
+    } else {
+      toast(`签到成功，获得 ${earned} 积分，当前积分 ${Number(result.credits || 0).toLocaleString()}`, "ok");
+    }
     loadAccounts();
   } catch (err) {
     toast(err.message, "err");
@@ -239,6 +452,20 @@ function showKeyModal(fullKey, item) {
       : `<p>密钥已保存，平台显示：${esc(item.api_key_masked || "已创建")}</p><p style='color:var(--muted)'>BreezeBlue 只在创建时返回一次性密钥，历史密钥无法再次读取。</p><div class='actions'><button class='btn primary' onclick='closeModal()'>关闭</button></div>`);
 }
 
+// Clipboard with a fall-back: http and older webviews refuse the async API.
+async function copyText(text, okMessage) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (e) {
+    const box = document.createElement("textarea");
+    box.value = text;
+    document.body.appendChild(box);
+    box.select();
+    document.execCommand("copy");
+    box.remove();
+  }
+  toast(okMessage || "已复制", "ok");
+}
 async function copyFullKey() {
   const input = document.getElementById("fullKeyInput");
   try {
@@ -256,19 +483,27 @@ function showAddAccountModal() {
   modal.classList.remove("hidden");
   const box = document.getElementById("modalBox");
   box.innerHTML =
-    "<h3>添加账户</h3>" +
+    "<h3>添加" + (channel === "all" ? "账户" : PLATFORM_LABELS[channel]) + "</h3>" +
     "<form id='addAccountForm'>" +
-    "<label><span>类型</span><select id='addKind'><option value='breezeblue'>BreezeBlue 账户（要登录签到）</option><option value='relay'>只中转的上游（地址 + Key）</option></select></label>" +
+    "<label id='addKindWrap'><span>类型</span><select id='addKind'><option value='breezeblue'>BreezeBlue 账户（要登录签到）</option><option value='relay'>只中转的上游（地址 + Key）</option></select></label>" +
     "<label><span>名称/备注</span><input name='label' placeholder='可选'></label>" +
     "<label class='only-breeze'><span>邮箱</span><input name='email'></label>" +
     "<label class='only-breeze'><span>密码</span><input name='password' type='password'></label>" +
     "<label class='only-breeze'><span>自动签到</span><input name='auto_checkin' type='checkbox' checked></label>" +
-    "<label class='only-relay' style='display:none'><span>上游地址</span><input name='base_url' placeholder='https://tokenharbor.ai/v1'></label>" +
+    `<label class='only-relay' style='display:none'><span>上游地址</span><input name='base_url' placeholder='https://上游地址/v1'></label>` +
     "<label class='only-relay' style='display:none'><span>上游 Key</span><input name='api_key' type='password' placeholder='只浏览目录可留空'></label>" +
     "<div class='actions'><button class='btn ghost' type='button' onclick='closeModal()'>取消</button> <button class='btn primary' type='submit'>添加</button></div>" +
     "</form>";
   const form = document.getElementById("addAccountForm");
   const kindSel = document.getElementById("addKind");
+  // Inside one channel the channel already is the type, and the address is settled,
+  // so a Key is usually all there is left to paste.
+  const sameChannel = relayItems.find(function (a) { return (a.platform || "breezeblue") === channel; });
+  if (channel !== "all") {
+    kindSel.value = channel === "breezeblue" ? "breezeblue" : "relay";
+    if (sameChannel) form.base_url.value = sameChannel.base_url || "";
+    else if (CHANNEL_URLS[channel]) form.base_url.value = CHANNEL_URLS[channel];
+  }
   // A hidden input that is still "required" blocks submit, so required travels with
   // whichever type is showing.
   function syncKind() {
@@ -278,6 +513,7 @@ function showAddAccountModal() {
     });
     form.querySelectorAll("[required]").forEach(function (el) { el.required = false; });
     if (breeze) { form.email.required = true; form.password.required = true; }
+    document.getElementById("addKindWrap").style.display = channel === "all" ? "" : "none";
   }
   kindSel.addEventListener("change", syncKind);
   syncKind();
@@ -790,6 +1026,8 @@ document.getElementById("refreshBtn").addEventListener("click", function () {
 
 document.getElementById("refreshLogsBtn").addEventListener("click", loadLogs);
 document.getElementById("addAccountBtn").addEventListener("click", showAddAccountModal);
+document.getElementById("addKeyBtn").addEventListener("click", showAddKeyModal);
+document.getElementById("keyBase").addEventListener("click", function () { copyText(this.textContent, "已复制，本地把 base_url 填成它就行"); });
 document.getElementById("addAccountBtn2").addEventListener("click", showAddAccountModal);
 document.getElementById("sendRelayBtn").addEventListener("click", sendRelay);
 document.getElementById("backupNowBtn").addEventListener("click", backupNow);

@@ -47,6 +47,7 @@
       <a data-view="accounts"><i>♟</i>账户列表</a>
       <a data-view="voice"><i>♪</i>音色工坊</a>
       <a data-view="relay"><i>⇄</i>API中转</a>
+      <a data-view="keys"><i>⚿</i>中转密钥</a>
       <a data-view="logs"><i>≡</i>签到日志</a>
       <a data-view="backup"><i>⛨</i>数据备份</a>
     </nav>
@@ -77,8 +78,9 @@
     </section>
 
     <section id="view-accounts" class="view">
+      <div class="seg-bar" id="channelTabs"></div>
       <div class="panel">
-        <div class="panel-head"><h3>账户列表</h3><button class="btn primary small" id="addAccountBtn2">+ 添加账户</button></div>
+        <div class="panel-head"><h3 id="accountsPanelTitle">账户列表</h3><button class="btn primary small" id="addAccountBtn2">+ 添加账户</button></div>
         <div class="table-wrap"><table id="accountTable"></table></div>
       </div>
     </section>
@@ -113,6 +115,15 @@
       </div>
     </section>
 
+    <section id="view-keys" class="view">
+      <div class="panel">
+        <div class="panel-head"><h3>中转密钥</h3><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span style="color:var(--muted);font-size:12px">调用地址</span><code id="keyBase" title="点一下就复制" style="font-size:13px;cursor:pointer;padding:3px 8px;border:1px solid var(--border);border-radius:6px"></code><button class="btn primary small" id="addKeyBtn">+ 新建 Key</button></div></div>
+        <div style="display:grid;gap:12px;padding:16px">
+          <p style="color:var(--muted);font-size:13px;margin:0">这里建的是本后台发的 Key：限定能走哪个渠道、能跑哪些模型，再配上请求数和 Token 的上限。本地把 Key 换成它就行，走哪个上游由 Key 的作用域决定。</p>
+          <div class="table-wrap"><table id="keyTable"></table></div>
+        </div>
+      </div>
+    </section>
     <section id="view-voice" class="view">
       <div class="panel">
         <div class="panel-head"><h3>音色工坊</h3><span style="color:var(--muted);font-size:12px">上传音频或视频就能克隆音色，试听满意就留着，不满意点「删掉它」腾位</span></div>

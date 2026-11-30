@@ -18,7 +18,7 @@ from typing import Any, Optional
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi import File, Form, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -32,6 +32,7 @@ import breezeblue_storage as storage
 import breezeblue_snapshot as snapshot
 import breezeblue_s3 as s3
 import tokenharbor_client as tokenharbor
+import relay_access as access
 
 
 DATA_DIR = os.path.join(BASE_DIR, "data")
@@ -557,6 +558,33 @@ def init_db() -> None:
                 error TEXT DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_checkin_logs_account_ts ON checkin_logs(account_id, ts);
+            CREATE TABLE IF NOT EXISTS relay_keys (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                key TEXT UNIQUE NOT NULL,
+                enabled INTEGER DEFAULT 1,
+                platforms TEXT DEFAULT '[]',
+                allowed_models TEXT DEFAULT '[]',
+                quota_preset TEXT DEFAULT 'unlimited',
+                rpm_limit INTEGER DEFAULT 0,
+                daily_request_limit INTEGER DEFAULT 0,
+                daily_token_limit INTEGER DEFAULT 0,
+                weekly_token_limit INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS relay_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                key_id INTEGER NOT NULL,
+                account_id INTEGER DEFAULT 0,
+                platform TEXT DEFAULT '',
+                model TEXT DEFAULT '',
+                kind TEXT DEFAULT '',
+                path TEXT DEFAULT '',
+                tokens INTEGER DEFAULT 0,
+                status INTEGER DEFAULT 0,
+                ts TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_relay_usage_key_ts ON relay_usage(key_id, ts);
             """
         )
         pw_hash = hashlib.sha256(DEFAULT_ADMIN_PASSWORD.encode()).hexdigest()
@@ -646,6 +674,28 @@ class AccountIn(BaseModel):
 class KeyIn(BaseModel):
     name: str = "BreezeBlue Manager"
     credit_limit: Optional[float] = None
+
+
+class RelayKeyIn(BaseModel):
+    """A key the relay itself issues: a channel list, a model list, and ceilings."""
+    name: str = "我的中转 Key"
+    platforms: list[str] = []
+    allowed_models: list[str] = []
+    quota_preset: str = "unlimited"
+    rpm_limit: int = 0
+    daily_request_limit: int = 0
+    daily_token_limit: int = 0
+    weekly_token_limit: int = 0
+
+
+class RelayKeyPatch(BaseModel):
+    enabled: Optional[bool] = None
+    quota_preset: Optional[str] = None
+    rpm_limit: Optional[int] = None
+    daily_request_limit: Optional[int] = None
+    daily_token_limit: Optional[int] = None
+    weekly_token_limit: Optional[int] = None
+    allowed_models: Optional[list[str]] = None
 
 
 @asynccontextmanager
@@ -816,10 +866,12 @@ async def add_account(body: AccountIn, admin: str = Depends(get_admin)):
 
 
 @app.get("/api/accounts")
-async def list_accounts(admin: str = Depends(get_admin)):
+async def list_accounts(request: Request, admin: str = Depends(get_admin)):
     with db() as conn:
         rows = conn.execute("SELECT * FROM accounts ORDER BY id").fetchall()
-    return [account_public(row) for row in rows]
+    # The key form needs the whole model shelf to offer, not just counts.
+    expand = request.query_params.get("catalog") == "1"
+    return [account_public(row, include_catalog=expand) for row in rows]
 
 
 @app.get("/api/accounts/{aid}/catalog")
@@ -1196,11 +1248,136 @@ async def s3_list_snapshots() -> list:
     return sorted(listed, key=lambda item: item["key"])[-10:][::-1]
 
 
-def relay_caller(request: Request) -> dict:
-    """Relay callers are either a signed-in admin or one of the accounts itself.
+def requested_model(body: bytes) -> str:
+    """The model a call names, wherever this channel happens to put it."""
+    try:
+        payload = json.loads(body.decode("utf-8", "replace")) if body else None
+    except Exception:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    return str(payload.get("model") or payload.get("model_id") or "").strip()
 
-    Accepting the account's own BreezeBlue key is what makes "call it from my own
+
+def key_public(row, usage: dict) -> dict:
+    limits = access.limits_of(row)
+    return {
+        "id": int(row["id"]),
+        "name": str(row["name"] or ""),
+        "key_masked": mask_secret(str(row["key"] or "")),
+        "enabled": bool(row["enabled"]),
+        "platforms": access.parse_list(row["platforms"]),
+        "allowed_models": access.parse_list(row["allowed_models"]),
+        "quota_preset": str(row["quota_preset"] or ""),
+        "preset_label": access.QUOTA_PRESET_LABELS.get(str(row["quota_preset"] or ""), "自定义"),
+        "rpm_limit": limits["rpm"],
+        "daily_request_limit": limits["daily_requests"],
+        "daily_token_limit": limits["daily_tokens"],
+        "weekly_token_limit": limits["weekly_tokens"],
+        "created_at": str(row["created_at"] or ""),
+        "usage": usage,
+    }
+
+
+def key_usage_window(key_id: int) -> dict:
+    """What this key has spent today and this week, straight from the call log."""
+    now = datetime.now(LOCAL_TZ)
+    monday = (now - timedelta(days=now.weekday())).strftime("%Y-%m-%d")
+    with db() as conn:
+        today = conn.execute("SELECT COUNT(*) c, COALESCE(SUM(tokens),0) t FROM relay_usage WHERE key_id=? AND ts LIKE ?",
+                            (int(key_id), now.strftime("%Y-%m-%d") + "%")).fetchone()
+        week = conn.execute("SELECT COUNT(*) c, COALESCE(SUM(tokens),0) t FROM relay_usage WHERE key_id=? AND ts>=?",
+                           (int(key_id), monday)).fetchone()
+    return {"today_requests": int(today["c"] or 0), "today_tokens": int(today["t"] or 0),
+            "week_requests": int(week["c"] or 0), "week_tokens": int(week["t"] or 0)}
+
+
+def record_relay_usage(scope: dict, row, path: str, model: str, tokens: int, status: int) -> None:
+    """One row per forwarded call, which is what the ceilings are measured against."""
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO relay_usage(key_id,account_id,platform,model,kind,path,tokens,status,ts)
+               VALUES(?,?,?,?,?,?,?,?,?)""",
+            (int(scope["row"]["id"]), int(row["id"]), row_platform(row), str(model or "")[:160],
+             access.relay_path_kind(path, model), str(path)[:300], int(tokens or 0), int(status), now_iso()),
+        )
+
+
+@app.get("/api/relay-keys")
+async def list_relay_keys(admin: str = Depends(get_admin)):
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM relay_keys ORDER BY id").fetchall()
+    return {"ok": True, "items": [key_public(r, key_usage_window(int(r["id"]))) for r in rows],
+            "presets": [{"id": k, "label": v, "limits": list(access.QUOTA_PRESETS[k])}
+                        for k, v in access.QUOTA_PRESET_LABELS.items() if k != "custom"],
+            "channels": [{"id": k, "label": v} for k, v in PLATFORM_LABELS.items()]}
+
+
+@app.post("/api/relay-keys")
+async def create_relay_key(body: RelayKeyIn, request: Request, admin: str = Depends(get_admin)):
+    preset = (body.quota_preset or "unlimited").strip()
+    if preset in access.QUOTA_PRESETS:
+        pdt, pwt, pdr = access.QUOTA_PRESETS[preset]
+        # The preset is the default; anything the admin typed outright wins.
+        dt = body.daily_token_limit or pdt
+        wt = body.weekly_token_limit or pwt
+        dr = body.daily_request_limit or pdr
+    else:
+        dt, wt, dr = body.daily_token_limit, body.weekly_token_limit, body.daily_request_limit
+    key = "rk-" + secrets.token_urlsafe(24)
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO relay_keys(name,key,enabled,platforms,allowed_models,quota_preset,rpm_limit,
+                   daily_request_limit,daily_token_limit,weekly_token_limit,created_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (body.name.strip()[:120] or "我的中转 Key", key, 1,
+             access.dumps_list(body.platforms), access.dumps_list(body.allowed_models),
+             preset or "custom", max(0, int(body.rpm_limit or 0)), max(0, int(dr)),
+             max(0, int(dt)), max(0, int(wt)), now_iso()),
+        )
+    with db() as conn:
+        row = conn.execute("SELECT * FROM relay_keys WHERE key=?", (key,)).fetchone()
+    return {"ok": True, "key": key, "base_url": str(request.base_url).rstrip("/") + "/v1",
+            "item": key_public(row, key_usage_window(int(row["id"])))}
+
+
+@app.put("/api/relay-keys/{kid}")
+async def update_relay_key(kid: int, body: RelayKeyPatch, admin: str = Depends(get_admin)):
+    with db() as conn:
+        row = conn.execute("SELECT * FROM relay_keys WHERE id=?", (int(kid),)).fetchone()
+        if not row:
+            raise HTTPException(404, "这把 Key 不存在")
+        limits = access.limits_of(row)
+        preset = body.quota_preset or str(row["quota_preset"] or "custom")
+        dt = body.daily_token_limit if body.daily_token_limit is not None else limits["daily_tokens"]
+        wt = body.weekly_token_limit if body.weekly_token_limit is not None else limits["weekly_tokens"]
+        dr = body.daily_request_limit if body.daily_request_limit is not None else limits["daily_requests"]
+        rpm = body.rpm_limit if body.rpm_limit is not None else limits["rpm"]
+        models = access.dumps_list(body.allowed_models) if body.allowed_models is not None else str(row["allowed_models"] or "[]")
+        conn.execute(
+            """UPDATE relay_keys SET enabled=?,quota_preset=?,rpm_limit=?,daily_request_limit=?,
+                   daily_token_limit=?,weekly_token_limit=?,allowed_models=?,created_at=created_at
+               WHERE id=?""",
+            (int(row["enabled"]) if body.enabled is None else int(body.enabled), preset, max(0, int(rpm)),
+             max(0, int(dr)), max(0, int(dt)), max(0, int(wt)), models, int(kid)),
+        )
+        row = conn.execute("SELECT * FROM relay_keys WHERE id=?", (int(kid),)).fetchone()
+    return {"ok": True, "item": key_public(row, key_usage_window(int(kid)))}
+
+
+@app.delete("/api/relay-keys/{kid}")
+async def delete_relay_key(kid: int, admin: str = Depends(get_admin)):
+    with db() as conn:
+        conn.execute("DELETE FROM relay_keys WHERE id=?", (int(kid),))
+    return {"ok": True}
+
+
+def relay_caller(request: Request) -> dict:
+    """Who is calling: an admin session, one of the keys we issue, or an account itself.
+
+    Accepting the account's own upstream key is what makes "call it from my own
     machine" work: local tools keep sending xi-api-key and only change base_url.
+    A key we issue carries its own scope, which is checked before anything leaves.
     """
     bearer = str(request.headers.get("Authorization") or "").replace("Bearer ", "").strip()
     credential = str(request.headers.get("xi-api-key") or "").strip() or bearer
@@ -1209,30 +1386,46 @@ def relay_caller(request: Request) -> dict:
     with db() as conn:
         session = conn.execute("SELECT username FROM sessions WHERE token=? AND expires_at>?", (credential, time.time())).fetchone()
     if session:
-        return {"kind": "session", "account": None}
+        return {"kind": "session", "account": None, "scope": None}
+    with db() as conn:
+        relay_key = conn.execute("SELECT * FROM relay_keys WHERE key=? AND enabled=1", (credential,)).fetchone()
+    if relay_key:
+        return {"kind": "key", "account": None, "scope": {
+            "row": relay_key,
+            "platforms": access.parse_list(relay_key["platforms"]),
+            "allowed_models": access.parse_list(relay_key["allowed_models"]),
+            "limits": access.limits_of(relay_key),
+        }}
     with db() as conn:
         account = conn.execute("SELECT * FROM accounts WHERE api_key=? AND enabled=1", (credential,)).fetchone()
     if account:
-        return {"kind": "account", "account": account}
-    raise HTTPException(401, "凭证无效：既不是后台会话，也不是某个已添加账户的 Key")
+        return {"kind": "account", "account": account, "scope": None}
+    raise HTTPException(401, "凭证无效：既不是后台会话，也不是后台发出去的 Key")
 
 
 def resolve_relay_account(request: Request, caller: dict):
-    """A key holder is locked to its own account; only the admin picks by account_id."""
+    """Pick the upstream to forward to, never leaving the caller's allowed channels."""
     if caller["kind"] == "account":
         return caller["account"]
+    scope = (caller.get("scope") or {})
+    channels = scope.get("platforms") or []
+    names = "/".join(PLATFORM_LABELS.get(p, p) for p in channels)
     value = request.headers.get("X-BreezeBlue-Account") or request.query_params.get("account_id") or ""
     if value:
         row = get_account_row(int(value))
         if not row:
             raise HTTPException(404, "要找的账户不在这个后台里")
+        if channels and row_platform(row) not in channels:
+            raise HTTPException(403, f"这把 Key 只允许走 {names}，用不到 {PLATFORM_LABELS.get(row_platform(row), '这个渠道')}")
         return row
     with db() as conn:
-        rows = conn.execute("SELECT id FROM accounts WHERE enabled=1 ORDER BY id LIMIT 2").fetchall()
+        rows = conn.execute("SELECT * FROM accounts WHERE enabled=1 ORDER BY id").fetchall()
+    if channels:
+        rows = [r for r in rows if row_platform(r) in channels]
     if len(rows) == 1:
-        return get_account_row(int(rows[0]["id"]))
+        return rows[0]
     if not rows:
-        raise HTTPException(404, "还没有添加任何账户或中转上游")
+        raise HTTPException(404, f"还没有 {names} 这个渠道的账户" if channels else "还没有添加任何账户或中转上游")
     raise HTTPException(400, "多个账户时必须指定 account_id")
 
 
@@ -1242,6 +1435,11 @@ async def relay_v1(rest: str, request: Request):
     row = resolve_relay_account(request, caller)
     platform = row_platform(row)
     label = PLATFORM_LABELS.get(platform, "上游")
+    scope = caller.get("scope") or {}
+    model = requested_model(await request.body())
+    allowed_models = scope.get("allowed_models") or []
+    if allowed_models and not access.model_matches(model, allowed_models):
+        raise HTTPException(403, f"这把 Key 不允许调用模型 {model or '(请求里没写 model)'}")
     if platform == "breezeblue" and not row["api_key"]:
         try:
             await breezeblue_auto_login(int(row["id"]), create_key=True)
@@ -1259,13 +1457,24 @@ async def relay_v1(rest: str, request: Request):
     key = str(row["api_key"] or "")
     if not key and platform == "breezeblue":
         raise HTTPException(409, "BreezeBlue API Key 尚未生成")
-    if key and caller["kind"] == "session":
+    # An admin session token and one of our own scoped keys both mean the same thing
+    # here: what travels upstream is the channel's credential, never the caller's.
+    if key and caller["kind"] in ("session", "key"):
         upstream_headers = {k: v for k, v in upstream_headers.items()
                            if k.lower() not in ("xi-api-key", "authorization")}
         if platform == "breezeblue":
             upstream_headers["xi-api-key"] = key
         upstream_headers["authorization"] = f"Bearer {key}"
     query = [(k, v) for k, v in request.query_params.multi_items() if k != "account_id"]
+    # Ceilings are checked before anything leaves, so a spent key never spends more.
+    if scope:
+        limits = scope.get("limits") or {}
+        usage = key_usage_window(int(scope["row"]["id"]))
+        spent = access.quota_exceeded(limits, usage)
+        if spent:
+            raise HTTPException(429, spent)
+        if not access.rate_ok(f"rk:{scope['row']['id']}", int(limits.get("rpm") or 0)):
+            raise HTTPException(429, f"这把 Key 太快了，限 {limits['rpm']} 次/分钟")
     client = make_client()
     try:
         req = client.build_request(request.method, upstream_origin(row) + request.url.path, headers=upstream_headers, params=query, content=body)
@@ -1289,7 +1498,20 @@ async def relay_v1(rest: str, request: Request):
 
     with db() as conn:
         conn.execute("UPDATE accounts SET last_used_at=?,updated_at=? WHERE id=?", (now_iso(), now_iso(), int(row["id"])))
-    return StreamingResponse(stream_body(), status_code=upstream.status_code, headers=response_headers, media_type=upstream.headers.get("content-type", "application/json"))
+    ctype = str(upstream.headers.get("content-type", "application/json"))
+    if caller["kind"] == "key" or "json" in ctype.lower():
+        # JSON answers are read in full: that is what lets us count the tokens the
+        # upstream says it spent, and httpx hands back already decompressed bytes.
+        raw = await upstream.aread()
+        await upstream.aclose()
+        await client.aclose()
+        if caller["kind"] == "key":
+            record_relay_usage(scope, row, request.url.path, model,
+                               access.tokens_in_body(ctype, raw), int(upstream.status_code))
+        return Response(content=raw, status_code=upstream.status_code, headers=response_headers, media_type=ctype)
+    if caller["kind"] == "key":
+        record_relay_usage(scope, row, request.url.path, model, 0, int(upstream.status_code))
+    return StreamingResponse(stream_body(), status_code=upstream.status_code, headers=response_headers, media_type=ctype)
 
 
 @app.get("/")

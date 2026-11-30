@@ -73,6 +73,13 @@ input:focus,select:focus,textarea:focus{border-color:var(--accent)}
 .panel-head{padding:14px 18px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center}
 .panel-head h3{font-size:14px;font-weight:600}
 .panel-body{padding:18px}
+/* Horizontal channel switcher: one tab per platform that has a row. */
+.seg-bar{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px}
+.seg{display:inline-flex;align-items:center;gap:7px;background:var(--panel);border:1px solid var(--line);color:var(--muted);border-radius:8px;padding:7px 13px;font-size:12.5px;cursor:pointer;transition:.15s}
+.seg:hover{border-color:var(--accent);color:var(--txt)}
+.seg.active{background:color-mix(in srgb,var(--accent) 16%,transparent);border-color:var(--accent);color:var(--txt)}
+.seg b{font-weight:600;font-size:11px;color:var(--muted)}
+.seg.active b{color:var(--accent2)}
 
 /* Key/value list */
 .kv-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:1px;background:var(--line);border-bottom:1px solid var(--line)}
