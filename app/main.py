@@ -1411,11 +1411,16 @@ def relay_caller(request: Request) -> dict:
     raise HTTPException(401, "凭证无效：既不是后台会话，也不是后台发出去的 Key")
 
 
-def resolve_relay_account(request: Request, caller: dict, model: str = ""):
-    """Pick the upstream to forward to, never leaving the caller's allowed channels."""
+def pick_rows(request: Request, caller: dict, model: str = "") -> list:
+    """The upstream rows a caller may use, narrowed by an explicit pin, the channels
+    the key is allowed on, and the model the request names.
+
+    A scoped key names a model, not a row: when one channel holds several rows, the
+    ones whose catalogue actually carry that model are the ones it meant.
+    """
     if caller["kind"] == "account":
-        return caller["account"]
-    scope = (caller.get("scope") or {})
+        return [caller["account"]]
+    scope = caller.get("scope") or {}
     channels = scope.get("platforms") or []
     names = "/".join(PLATFORM_LABELS.get(p, p) for p in channels)
     value = request.headers.get("X-BreezeBlue-Account") or request.query_params.get("account_id") or ""
@@ -1425,40 +1430,30 @@ def resolve_relay_account(request: Request, caller: dict, model: str = ""):
             raise HTTPException(404, "要找的账户不在这个后台里")
         if channels and row_platform(row) not in channels:
             raise HTTPException(403, f"这把 Key 只允许走 {names}，用不到 {PLATFORM_LABELS.get(row_platform(row), '这个渠道')}")
-        return row
+        return [row]
     with db() as conn:
         rows = conn.execute("SELECT * FROM accounts WHERE enabled=1 ORDER BY id").fetchall()
     if channels:
         rows = [r for r in rows if row_platform(r) in channels]
-    # A scoped key names a model, not a row: when one channel holds several rows,
-    # the one whose catalogue actually carries that model is the one it meant.
     if len(rows) > 1 and model:
         named = [r for r in rows if any(
             access.model_matches(model, [str(m.get("model_id") or m.get("id") or "")])
             for m in json_load(r["models_json"], []) if isinstance(m, dict))]
         if named:
             rows = named
-    if len(rows) == 1:
-        return rows[0]
     if not rows:
         raise HTTPException(404, f"还没有 {names} 这个渠道的账户" if channels else "还没有添加任何账户或中转上游")
-    raise HTTPException(400, "多个账户时必须指定 account_id")
+    return rows
 
 
-def scope_catalog(channels: list[str]) -> list[dict]:
-    """Every model we know about across the channels a key may use, deduplicated,
-    each one tagged with the channel it came from."""
-    with db() as conn:
-        rows = conn.execute("SELECT platform, models_json FROM accounts WHERE enabled=1 ORDER BY id").fetchall()
+def catalog_of(rows: list) -> list[dict]:
+    """The models these rows expose, deduplicated and tagged with their channel."""
     seen: dict[str, dict] = {}
     for row in rows:
-        platform = row_platform(row)
-        if channels and platform not in channels:
-            continue
-        label = PLATFORM_LABELS.get(platform, "上游")
-        for model in json_load(row["models_json"], []):
-            if isinstance(model, dict) and model.get("model_id"):
-                seen.setdefault(str(model["model_id"]), dict(model, channel=label))
+        label = PLATFORM_LABELS.get(row_platform(row), "上游")
+        for entry in json_load(row["models_json"], []):
+            if isinstance(entry, dict) and entry.get("model_id"):
+                seen.setdefault(str(entry["model_id"]), dict(entry, channel=label))
     return list(seen.values())
 
 
@@ -1469,15 +1464,18 @@ async def relay_v1(rest: str, request: Request):
     model = requested_model(body)
     scope = caller.get("scope") or {}
     allowed_models = scope.get("allowed_models") or []
+    rows = pick_rows(request, caller, model)
     # "What can this key call?" is a question we can answer ourselves: listing straight
-    # from our own catalogue means a key never sees a model it would be refused, and a
-    # listing request never needs to guess which of several rows it was meant for.
+    # from the rows in front of us means a key never sees a model it would be refused.
     if request.method == "GET" and rest.strip("/").lower() == "models":
         return JSONResponse({"object": "list", "data": [
             {"id": str(m["model_id"]), "object": "model",
              "name": str(m.get("name") or m["model_id"]), "owned_by": str(m.get("channel") or "api")}
-            for m in access.filter_models(scope_catalog(scope.get("platforms") or []), allowed_models)]})
-    row = resolve_relay_account(request, caller, model)
+            for m in access.filter_models(catalog_of(rows), allowed_models)]})
+    if len(rows) > 1:
+        raise HTTPException(400, f"有 {len(rows)} 个上游都提供 {model}，请在请求里带上 account_id 指定一个"
+                                if model else f"这个渠道有 {len(rows)} 个上游，请带上 account_id 或写明 model")
+    row = rows[0]
     platform = row_platform(row)
     label = PLATFORM_LABELS.get(platform, "上游")
     if allowed_models and not access.model_matches(model, allowed_models):
