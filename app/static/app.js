@@ -312,6 +312,8 @@ function showAddKeyModal() {
   refillKeyPreset();
   renderChecks("keyChannelBox", channels.map(function (p) { return [p, PLATFORM_LABELS[p] || p, ""]; }));
   document.querySelectorAll("#keyChannelBox input").forEach(function (b) { b.checked = b.value === scoped; });
+  // Checking a channel is what narrows the model list below it.
+  document.querySelectorAll("#keyChannelBox input").forEach(function (b) { b.addEventListener("change", refillKeyModels); });
   refillKeyModels();
   document.getElementById("keyPreset").addEventListener("change", refillKeyPreset);
   document.getElementById("addKeyForm").addEventListener("submit", async function (e) {
