@@ -154,18 +154,50 @@ function quotaText(k) {
   return bits.length ? bits.join("，") : "不限量";
 }
 
-function keyModelsFor(p) {
+function modelKind(m) {
+  const id = String(m.model_id || m.id || "").toLowerCase();
+  if (m.voice_type || /tts|voice|speech|audio/.test(id)) return "语音";
+  if (/image|photo|dall/.test(id)) return "图片";
+  if (/video/.test(id)) return "视频";
+  if (/embed/.test(id)) return "向量";
+  return "文本";
+}
+
+// The model list a channel chooser should offer: id first, because that is what the
+// caller has to type, with the kind and the channel it came from underneath.
+function keyModelsFor(platforms) {
   const out = [];
   (keyCatalog || []).forEach(function (a) {
-    if (p && (a.platform || "breezeblue") !== p) return;
+    const p = a.platform || "breezeblue";
+    if (platforms.length && platforms.indexOf(p) < 0) return;
     (a.models || []).forEach(function (m) {
       const id = m.model_id || m.id;
       if (id && !out.some(function (x) { return x[0] === id; })) {
-        out.push([id, (m.name || id) + " · " + (PLATFORM_LABELS[a.platform || "breezeblue"] || a.platform)]);
+        out.push([id, id, modelKind(m) + " · " + (PLATFORM_LABELS[p] || p)]);
       }
     });
   });
   return out;
+}
+
+function renderChecks(boxId, items) {
+  const box = document.getElementById(boxId);
+  if (!box) return;
+  box.innerHTML = items.length
+    ? items.map(function (c) {
+        return `<label class='check-card'><input type='checkbox' value='${esc(c[0])}'><span>${esc(c[1])}</span>`
+          + (c[2] ? `<small>${esc(c[2])}</small>` : "") + "</label>";
+      }).join("")
+    : "<div class='pick-empty'>这里还没有可选的渠道或模型</div>";
+}
+
+function pickedIds(boxId) {
+  return [].map.call(document.querySelectorAll("#" + boxId + " input:checked"), function (b) { return b.value; });
+}
+
+function pickSet(boxId, on) {
+  document.querySelectorAll("#" + boxId + " input").forEach(function (b) { b.checked = on; });
+  if (boxId === "keyChannelBox") refillKeyModels();
 }
 
 function renderKeyTable() {
@@ -243,19 +275,29 @@ async function deleteKey(id) {
 function showAddKeyModal() {
   // Inside a channel tab the channel is already chosen, so the form stops asking again.
   const scoped = channel !== "all" ? channel : "";
-  const channels = keyCatalog.length
-    ? Object.keys(PLATFORM_LABELS).filter(function (p) {
-        return keyCatalog.some(function (a) { return (a.platform || "breezeblue") === p; });
-      }).map(function (p) { return [p, PLATFORM_LABELS[p]]; })
-    : [];
+  const channels = Object.keys(PLATFORM_LABELS).filter(function (p) {
+    return keyCatalog.some(function (a) { return (a.platform || "breezeblue") === p; });
+  });
   const modal = document.getElementById("modal");
   modal.classList.remove("hidden");
-  document.getElementById("modalBox").innerHTML =
+  const box = document.getElementById("modalBox");
+  box.classList.add("wide");
+  box.innerHTML =
     "<h3>新建中转 Key</h3>" +
     "<form id='addKeyForm'>" +
     "<label><span>名称</span><input id='keyName' placeholder='给这把 Key 起个名字'></label>" +
-    `<label${scoped ? " hidden" : ""}><span>限定渠道</span><select id='keyPlatform'></select></label>` +
-    "<label><span>允许的模型（不选＝全部）</span><select id='keyModels' multiple size='4'></select></label>" +
+    `<div class='pick'${scoped ? " hidden" : ""}>` +
+    "<div class='pick-bar'><span>可用渠道</span><i class='tools'>" +
+    "<button type='button' onclick=\"pickSet('keyChannelBox', true)\">全选</button>" +
+    "<button type='button' onclick=\"pickSet('keyChannelBox', false)\">清空</button></i></div>" +
+    "<div class='pick-hint'>不勾选就是全部渠道都能用。</div>" +
+    "<div class='pick-box' id='keyChannelBox'></div></div>" +
+    "<div class='pick'>" +
+    "<div class='pick-bar'><span>指定模型</span><i class='tools'>" +
+    "<button type='button' onclick=\"pickSet('keyModelBox', true)\">全选</button>" +
+    "<button type='button' onclick=\"pickSet('keyModelBox', false)\">清空</button></i></div>" +
+    "<div class='pick-hint'>不勾选就是所选渠道内的全部模型，勾选后只开放对应模型。</div>" +
+    "<div class='pick-box' id='keyModelBox'></div></div>" +
     "<label><span>额度预设</span><select id='keyPreset'></select></label>" +
     "<div class='hint' id='keyPresetHint'></div>" +
     "<div style='display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))'>" +
@@ -266,25 +308,21 @@ function showAddKeyModal() {
     "<div class='actions'><button class='btn ghost' type='button' onclick='closeModal()'>取消</button>" +
     " <button class='btn primary' type='submit'>建 Key</button></div>" +
     "</form>";
-  fillSelect("keyPlatform",
-    scoped ? [[scoped, PLATFORM_LABELS[scoped] || scoped]] : [["", "全部渠道"]].concat(channels),
-    "全部渠道");
   fillSelect("keyPreset", [["custom", "自定义"]].concat(keyPresets.map(function (p) { return [p.id, p.label]; })), "自定义");
   refillKeyPreset();
+  renderChecks("keyChannelBox", channels.map(function (p) { return [p, PLATFORM_LABELS[p] || p, ""]; }));
+  document.querySelectorAll("#keyChannelBox input").forEach(function (b) { b.checked = b.value === scoped; });
   refillKeyModels();
   document.getElementById("keyPreset").addEventListener("change", refillKeyPreset);
-  document.getElementById("keyPlatform").addEventListener("change", refillKeyModels);
   document.getElementById("addKeyForm").addEventListener("submit", async function (e) {
     e.preventDefault();
-    const chosen = [].map.call(document.getElementById("keyModels").selectedOptions, function (o) { return o.value; });
-    const one = document.getElementById("keyPlatform").value;
     try {
       const res = await api("/relay-keys", {
         method: "POST",
         body: JSON.stringify({
           name: document.getElementById("keyName").value.trim(),
-          platforms: one ? [one] : [],
-          allowed_models: chosen,
+          platforms: pickedIds("keyChannelBox"),
+          allowed_models: pickedIds("keyModelBox"),
           quota_preset: document.getElementById("keyPreset").value,
           rpm_limit: Number(document.getElementById("keyRpm").value || 0),
           daily_request_limit: Number(document.getElementById("keyReq").value || 0),
@@ -299,7 +337,12 @@ function showAddKeyModal() {
 }
 
 function refillKeyModels() {
-  fillSelect("keyModels", keyModelsFor(document.getElementById("keyPlatform").value), "这个渠道还没同步出模型");
+  // Checking a channel narrows the model list to that channel, and any model that
+  // leaves the list stops being part of the key's scope.
+  const on = pickedIds("keyChannelBox");
+  const had = pickedIds("keyModelBox");
+  renderChecks("keyModelBox", keyModelsFor(on));
+  document.querySelectorAll("#keyModelBox input").forEach(function (b) { b.checked = had.indexOf(b.value) >= 0; });
 }
 
 function refillKeyPreset() {
@@ -561,6 +604,7 @@ function showAddAccountModal() {
 
 function closeModal() {
   document.getElementById("modal").classList.add("hidden");
+  document.getElementById("modalBox").classList.remove("wide");
 }
 
 async function loadBackup() {

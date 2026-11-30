@@ -795,6 +795,10 @@ async def relay_sync_account(account_id: int) -> dict:
         except Exception as exc:
             note = (note + "；" if note else "") + f"这个 Key 读不到模型：{str(exc)[:140]}"
     models = tokenharbor.merge_catalogs(free, called)
+    if platform == "tokenharbor":
+        # This account only holds a free tier, so the paid ids the key can list are
+        # not models anyone here can actually call.
+        models = tokenharbor.only_free(models)
     if not models:
         raise HTTPException(502, note or "这个上游没给出可用的模型列表")
     with db() as conn:

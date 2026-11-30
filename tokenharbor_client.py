@@ -117,6 +117,12 @@ def merge_catalogs(*catalogs: list[dict]) -> list[dict]:
     return list(merged.values())
 
 
+def only_free(models: list[dict]) -> list[dict]:
+    """What the key is actually allowed to spend: this account holds a free tier only,
+    so a paid id on the list is a promise we cannot keep."""
+    return [m for m in (models or []) if str(m.get("model_id") or "").lower().endswith(":free")]
+
+
 async def page_catalog() -> list[dict]:
     """The free list as the site publishes it; empty when the page shape changes."""
     async with httpx.AsyncClient(timeout=40, follow_redirects=True) as client:

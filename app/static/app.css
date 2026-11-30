@@ -104,10 +104,28 @@ tr:hover td{background:var(--panel2)}
 
 /* Modal */
 .modal-wrap{position:fixed;inset:0;background:rgba(0,0,0,.55);display:grid;place-items:center;z-index:10}
-.modal{width:min(460px,92vw);background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px;box-shadow:0 30px 80px rgba(0,0,0,.4)}
+.modal{width:min(460px,92vw);max-height:90vh;overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px;box-shadow:0 30px 80px rgba(0,0,0,.4)}
+.modal.wide{width:min(760px,94vw)}
 .modal h3{font-size:15px;margin-bottom:16px}
 .modal label{margin-bottom:12px}
 .modal .actions{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}
+
+/* Channel and model pickers: both are multi-select, and the model list follows the channels */
+.pick{margin-bottom:14px}
+.pick-bar{display:flex;align-items:center;gap:10px;margin-bottom:6px}
+.pick-bar>span{font-size:13px;font-weight:600}
+.pick-bar .tools{margin-left:auto;display:flex;gap:12px;font-style:normal}
+.pick-bar .tools button{background:none;border:0;color:var(--muted);cursor:pointer;font:inherit;font-size:11.5px;padding:0}
+.pick-bar .tools button:hover{color:var(--accent2)}
+.pick-hint{font-size:11.5px;color:var(--muted);margin-bottom:8px}
+.pick-box{display:grid;grid-template-columns:repeat(auto-fill,minmax(158px,1fr));gap:8px;max-height:172px;overflow:auto;padding:2px}
+.pick-empty{grid-column:1/-1;color:var(--muted);font-size:12px;padding:14px;text-align:center}
+.check-card{display:grid;grid-template-columns:auto 1fr;grid-template-rows:auto auto;column-gap:8px;align-items:center;border:1px solid var(--line);border-radius:8px;padding:8px 10px;cursor:pointer}
+.modal .check-card{margin:0}
+.check-card:hover{border-color:var(--accent)}
+.check-card input[type=checkbox]{grid-row:1/3;width:auto;height:15px;padding:0;border:0;background:none;margin:0;accent-color:var(--accent)}
+.check-card span{font-size:12px;line-height:1.3;word-break:break-all}
+.check-card small{color:var(--muted);font-size:11px;line-height:1.2}
 
 /* Toast */
 .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:var(--panel);border:1px solid var(--line);padding:12px 22px;border-radius:10px;z-index:11;font-size:13.5px;box-shadow:0 12px 40px rgba(0,0,0,.4);transition:.25s;opacity:0}
