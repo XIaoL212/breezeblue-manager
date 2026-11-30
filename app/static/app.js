@@ -175,8 +175,17 @@ function renderKeyTable() {
     el.innerHTML = `<tr><td colspan='${head.length}' style='text-align:center;color:var(--muted);padding:30px'>还没有中转 Key</td></tr>`;
     return;
   }
+  // A key with no channel list is free to roam, so it belongs under every tab.
+  const rows = keyItems.filter(function (k) {
+    return channel === "all" || !(k.platforms || []).length
+      || (k.platforms || []).indexOf(channel) >= 0;
+  });
+  if (!rows.length) {
+    el.innerHTML = `<tr><td colspan='${head.length}' style='text-align:center;color:var(--muted);padding:30px'>这个渠道下还没有中转 Key</td></tr>`;
+    return;
+  }
   let html = "<thead><tr>" + head.map(function (h) { return `<th>${h}</th>`; }).join("") + "</tr></thead><tbody>";
-  for (const k of keyItems) {
+  for (const k of rows) {
     const chans = (k.platforms || []).map(function (p) { return PLATFORM_LABELS[p] || p; }).join("、") || "全部渠道";
     const models = k.allowed_models || [];
     const modelText = models.length
@@ -232,6 +241,8 @@ async function deleteKey(id) {
 }
 
 function showAddKeyModal() {
+  // Inside a channel tab the channel is already chosen, so the form stops asking again.
+  const scoped = channel !== "all" ? channel : "";
   const channels = keyCatalog.length
     ? Object.keys(PLATFORM_LABELS).filter(function (p) {
         return keyCatalog.some(function (a) { return (a.platform || "breezeblue") === p; });
@@ -243,7 +254,7 @@ function showAddKeyModal() {
     "<h3>新建中转 Key</h3>" +
     "<form id='addKeyForm'>" +
     "<label><span>名称</span><input id='keyName' placeholder='给这把 Key 起个名字'></label>" +
-    "<label><span>限定渠道</span><select id='keyPlatform'></select></label>" +
+    `<label${scoped ? " hidden" : ""}><span>限定渠道</span><select id='keyPlatform'></select></label>` +
     "<label><span>允许的模型（不选＝全部）</span><select id='keyModels' multiple size='4'></select></label>" +
     "<label><span>额度预设</span><select id='keyPreset'></select></label>" +
     "<div class='hint' id='keyPresetHint'></div>" +
@@ -255,7 +266,9 @@ function showAddKeyModal() {
     "<div class='actions'><button class='btn ghost' type='button' onclick='closeModal()'>取消</button>" +
     " <button class='btn primary' type='submit'>建 Key</button></div>" +
     "</form>";
-  fillSelect("keyPlatform", [["", "全部渠道"]].concat(channels), "全部渠道");
+  fillSelect("keyPlatform",
+    scoped ? [[scoped, PLATFORM_LABELS[scoped] || scoped]] : [["", "全部渠道"]].concat(channels),
+    "全部渠道");
   fillSelect("keyPreset", [["custom", "自定义"]].concat(keyPresets.map(function (p) { return [p.id, p.label]; })), "自定义");
   refillKeyPreset();
   refillKeyModels();
@@ -334,14 +347,23 @@ function setChannel(name) {
   channel = name;
   localStorage.setItem("bb_channel", name);
   renderChannels();
-  loadAccounts();
+  // The bar filters whatever you are looking at, not just the account table.
+  const active = document.querySelector("#nav a.active");
+  const view = active ? active.dataset.view : "accounts";
+  if (view === "relay") loadRelayDefaults();
+  else if (view === "keys") loadKeys();
+  else loadAccounts();
+}
+
+function inChannel(a) {
+  return channel === "all" || (a.platform || "breezeblue") === channel;
 }
 
 async function loadAccounts() {
   try {
     relayItems = await api("/accounts");
     renderChannels();
-    const rows = relayItems.filter(function (a) { return channel === "all" || (a.platform || "breezeblue") === channel; });
+      const rows = relayItems.filter(inChannel);
     // A single relay channel has nothing to sign in to, so those columns drop out.
     const wide = channel === "all" || channel === "breezeblue";
     const head = ["ID", wide ? "账户" : "上游", "状态"]
@@ -886,7 +908,7 @@ async function loadRelayDefaults(preferId) {
   if (!relayItems.length) {
     try { relayItems = await api("/accounts"); } catch (err) { toast(err.message, "err"); return; }
   }
-  fillSelect("relayAccount", relayItems.map(function (a) {
+  fillSelect("relayAccount", relayItems.filter(inChannel).map(function (a) {
     const tag = PLATFORM_LABELS[a.platform] || "";
     return [String(a.id), a.relay_only
       ? `${a.label || a.email} · ${tag} · 模型 ${a.model_count}`

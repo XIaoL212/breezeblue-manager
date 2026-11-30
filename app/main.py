@@ -1337,7 +1337,7 @@ async def create_relay_key(body: RelayKeyIn, request: Request, admin: str = Depe
         )
     with db() as conn:
         row = conn.execute("SELECT * FROM relay_keys WHERE key=?", (key,)).fetchone()
-    return {"ok": True, "key": key, "base_url": str(request.base_url).rstrip("/") + "/v1",
+    return {"ok": True, "key": key, "base_url": public_origin(request) + "/v1",
             "item": key_public(row, key_usage_window(int(row["id"])))}
 
 
@@ -1372,6 +1372,14 @@ async def delete_relay_key(kid: int, admin: str = Depends(get_admin)):
     return {"ok": True}
 
 
+def public_origin(request: Request) -> str:
+    """The address to hand the caller, with the scheme the proxy saw, not the one
+    the container was addressed with."""
+    proto = str(request.headers.get("x-forwarded-proto") or request.url.scheme).split(",")[0].strip()
+    host = request.headers.get("host") or request.url.netloc
+    return f"{proto}://{host}"
+
+
 def relay_caller(request: Request) -> dict:
     """Who is calling: an admin session, one of the keys we issue, or an account itself.
 
@@ -1403,7 +1411,7 @@ def relay_caller(request: Request) -> dict:
     raise HTTPException(401, "凭证无效：既不是后台会话，也不是后台发出去的 Key")
 
 
-def resolve_relay_account(request: Request, caller: dict):
+def resolve_relay_account(request: Request, caller: dict, model: str = ""):
     """Pick the upstream to forward to, never leaving the caller's allowed channels."""
     if caller["kind"] == "account":
         return caller["account"]
@@ -1422,6 +1430,14 @@ def resolve_relay_account(request: Request, caller: dict):
         rows = conn.execute("SELECT * FROM accounts WHERE enabled=1 ORDER BY id").fetchall()
     if channels:
         rows = [r for r in rows if row_platform(r) in channels]
+    # A scoped key names a model, not a row: when one channel holds several rows,
+    # the one whose catalogue actually carries that model is the one it meant.
+    if len(rows) > 1 and model:
+        named = [r for r in rows if any(
+            access.model_matches(model, [str(m.get("model_id") or m.get("id") or "")])
+            for m in json_load(r["models_json"], []) if isinstance(m, dict))]
+        if named:
+            rows = named
     if len(rows) == 1:
         return rows[0]
     if not rows:
@@ -1429,15 +1445,41 @@ def resolve_relay_account(request: Request, caller: dict):
     raise HTTPException(400, "多个账户时必须指定 account_id")
 
 
+def scope_catalog(channels: list[str]) -> list[dict]:
+    """Every model we know about across the channels a key may use, deduplicated,
+    each one tagged with the channel it came from."""
+    with db() as conn:
+        rows = conn.execute("SELECT platform, models_json FROM accounts WHERE enabled=1 ORDER BY id").fetchall()
+    seen: dict[str, dict] = {}
+    for row in rows:
+        platform = row_platform(row)
+        if channels and platform not in channels:
+            continue
+        label = PLATFORM_LABELS.get(platform, "上游")
+        for model in json_load(row["models_json"], []):
+            if isinstance(model, dict) and model.get("model_id"):
+                seen.setdefault(str(model["model_id"]), dict(model, channel=label))
+    return list(seen.values())
+
+
 @app.api_route("/v1/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
 async def relay_v1(rest: str, request: Request):
+    body = await request.body()
     caller = relay_caller(request)
-    row = resolve_relay_account(request, caller)
+    model = requested_model(body)
+    scope = caller.get("scope") or {}
+    allowed_models = scope.get("allowed_models") or []
+    # "What can this key call?" is a question we can answer ourselves: listing straight
+    # from our own catalogue means a key never sees a model it would be refused, and a
+    # listing request never needs to guess which of several rows it was meant for.
+    if request.method == "GET" and rest.strip("/").lower() == "models":
+        return JSONResponse({"object": "list", "data": [
+            {"id": str(m["model_id"]), "object": "model",
+             "name": str(m.get("name") or m["model_id"]), "owned_by": str(m.get("channel") or "api")}
+            for m in access.filter_models(scope_catalog(scope.get("platforms") or []), allowed_models)]})
+    row = resolve_relay_account(request, caller, model)
     platform = row_platform(row)
     label = PLATFORM_LABELS.get(platform, "上游")
-    scope = caller.get("scope") or {}
-    model = requested_model(await request.body())
-    allowed_models = scope.get("allowed_models") or []
     if allowed_models and not access.model_matches(model, allowed_models):
         raise HTTPException(403, f"这把 Key 不允许调用模型 {model or '(请求里没写 model)'}")
     if platform == "breezeblue" and not row["api_key"]:
@@ -1448,7 +1490,6 @@ async def relay_v1(rest: str, request: Request):
     row = get_account_row(int(row["id"]))
     if not row:
         raise HTTPException(404, f"{label} 账户不存在")
-    body = await request.body()
     # Pass the caller's own headers through untouched, and only swap in the credential
     # we hold on their behalf: an admin session token is meaningless upstream, and each
     # site is signed the way it expects. BreezeBlue reads xi-api-key, every

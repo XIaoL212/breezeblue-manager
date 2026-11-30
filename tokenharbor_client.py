@@ -91,9 +91,10 @@ def normalize_api_models(payload: Any) -> list[dict]:
         if not model_id:
             continue
         free = model_id.lower().endswith(":free")
+        given = str(item.get("name") or "").strip() if isinstance(item, dict) else ""
         models.append({
             "model_id": model_id,
-            "name": free_label(model_id) if free else str((item or {}).get("name") if isinstance(item, dict) else "") or model_id,
+            "name": free_label(model_id) if free else given or model_id,
             "language_code": "",
             "origin": "free" if free else "api",
             "voice_type": "",
