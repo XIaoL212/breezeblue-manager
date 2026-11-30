@@ -31,6 +31,7 @@ import breezeblue_client as breezeblue
 import breezeblue_storage as storage
 import breezeblue_snapshot as snapshot
 import breezeblue_s3 as s3
+import tokenharbor_client as tokenharbor
 
 
 DATA_DIR = os.path.join(BASE_DIR, "data")
@@ -47,6 +48,32 @@ SESSION_TTL = float(os.environ.get("BREEZEBLUE_SESSION_TTL", "86400"))
 # are per-hop framing headers that httpx recomputes.
 HOP_HEADERS = {"connection", "keep-alive", "transfer-encoding", "content-encoding",
                "content-length", "date", "server", "host"}
+
+def platform_of(base_url: str) -> str:
+    base = str(base_url or "").lower()
+    if "tokenharbor.ai" in base:
+        return "tokenharbor"
+    if "breeze" in base or not base:
+        return "breezeblue"
+    return "custom"
+
+
+PLATFORM_LABELS = {"breezeblue": "BreezeBlue", "tokenharbor": "Token Harbor", "custom": "自定义上游"}
+
+
+def row_platform(row) -> str:
+    try:
+        stored = str(row["platform"] or "").strip().lower()
+    except (IndexError, KeyError):
+        stored = ""
+    return stored or platform_of(row["base_url"] if "base_url" in row.keys() else "")
+
+
+def upstream_origin(row) -> str:
+    """Origin only: the request arrives on our own /v1 prefix, and that prefix has
+    to survive the trip, so a stored base_url ending in /v1 is trimmed here."""
+    base = str(row["base_url"] or API_BASE_URL).rstrip("/")
+    return base[:-3] if base.lower().endswith("/v1") else base
 AUTO_CHECKIN_ENABLED = os.environ.get("BREEZEBLUE_AUTO_CHECKIN", "1").lower() not in ("0", "false", "no", "off")
 AUTO_CHECKIN_INTERVAL = float(os.environ.get("BREEZEBLUE_CHECKIN_INTERVAL", "3600"))
 DEFAULT_ADMIN = os.environ.get("BREEZEBLUE_ADMIN_USER", "XIaoL")
@@ -179,6 +206,8 @@ def account_public(row, include_catalog: bool = False) -> Optional[dict]:
         "email": mask_email(row["email"] or ""),
         "full_email": str(row["email"] or ""),
         "base_url": upstream,
+        "platform": row_platform(row),
+        "relay_only": row_platform(row) != "breezeblue",
         "enabled": bool(row["enabled"]),
         "status": status,
         "plan_code": str(row["plan_code"] or ""),
@@ -196,7 +225,7 @@ def account_public(row, include_catalog: bool = False) -> Optional[dict]:
         "current_key": account.get("current_key") or {},
         "balance": account.get("balance") or {},
         "entitlements": account.get("entitlements") or {},
-        "relay_base_url": f"{upstream}/v1",
+        "relay_base_url": upstream if upstream.lower().endswith("/v1") else f"{upstream}/v1",
         # Counts are cheap and always useful; the full catalog is opt-in so the
         # account list payload stays small on the 512 MB container.
         "model_count": len(models if isinstance(models, list) else []),
@@ -304,7 +333,7 @@ async def breezeblue_web_request(row, method: str, path: str, json_body: Optiona
 async def breezeblue_sync_account(account_id: int) -> dict:
     row = get_account_row(account_id)
     if not row:
-        raise HTTPException(404, "BreezeBlue 账户不存在")
+        raise HTTPException(404, "要找的账户不在这个后台里")
     key = str(row["api_key"] or "")
     if not key:
         raise HTTPException(400, "BreezeBlue API Key 尚未配置")
@@ -337,7 +366,7 @@ async def breezeblue_sync_account(account_id: int) -> dict:
 async def breezeblue_create_key_internal(account_id: int, name: str, credit_limit: Optional[float], create_only_if_missing: bool = False) -> dict:
     row = get_account_row(account_id)
     if not row:
-        raise HTTPException(404, "BreezeBlue 账户不存在")
+        raise HTTPException(404, "要找的账户不在这个后台里")
     if create_only_if_missing and row["api_key"]:
         return {"created": False, "api_key": ""}
     response = await breezeblue_web_request(row, "POST", "/v1/api-keys", json_body={"name": str(name or "BreezeBlue Manager")[:120], "credit_limit": credit_limit})
@@ -360,7 +389,7 @@ async def breezeblue_create_key_internal(account_id: int, name: str, credit_limi
 async def breezeblue_auto_login(account_id: int, create_key: bool = False) -> dict:
     row = get_account_row(account_id)
     if not row:
-        raise HTTPException(404, "BreezeBlue 账户不存在")
+        raise HTTPException(404, "要找的账户不在这个后台里")
     if not row["email"] or not row["password"]:
         raise HTTPException(400, "尚未保存 BreezeBlue 登录邮箱和密码")
     fingerprint = json_load(row["fingerprint_json"], {}) or new_fingerprint()
@@ -384,7 +413,7 @@ async def breezeblue_auto_login(account_id: int, create_key: bool = False) -> di
 async def breezeblue_claim_daily(account_id: int, force: bool = True) -> dict:
     row = get_account_row(account_id)
     if not row:
-        raise HTTPException(404, "BreezeBlue 账户不存在")
+        raise HTTPException(404, "要找的账户不在这个后台里")
     if not force and is_today(row["last_checkin_at"]):
         return {"ok": True, "already_claimed": True, "skipped": True, "item": account_public(row)}
     if not row["web_session"]:
@@ -546,6 +575,9 @@ def ensure_columns() -> None:
         # Each account carries the upstream it belongs to so a second site can be
         # added later without rewriting the relay.
         "base_url": "TEXT DEFAULT ''",
+        # ... and which of those sites it is, so the relay signs requests the way
+        # that site expects instead of always speaking BreezeBlue.
+        "platform": "TEXT DEFAULT ''",
     }
     with db() as conn:
         try:
@@ -602,10 +634,13 @@ class AdminIn(BaseModel):
 
 
 class AccountIn(BaseModel):
-    email: str
-    password: str
+    email: str = ""
+    password: str = ""
     label: str = ""
     auto_checkin: bool = True
+    # A relay-only upstream carries an address and a key instead of a login.
+    base_url: str = ""
+    api_key: str = ""
 
 
 class KeyIn(BaseModel):
@@ -684,9 +719,72 @@ def get_admin(request: Request) -> str:
     return str(row["username"])
 
 
+async def relay_sync_account(account_id: int) -> dict:
+    """Refresh what a relay-only upstream exposes: its model list, nothing else.
+
+    Token Harbor publishes its free list inside the marketing page and its callable
+    list through the key, so both are read and merged; a row with no key still ends
+    up usable for browsing, which is exactly how the site itself behaves.
+    """
+    row = get_account_row(account_id)
+    if not row:
+        raise HTTPException(404, "上游不存在")
+    base, key = str(row["base_url"] or ""), str(row["api_key"] or "")
+    platform = row_platform(row)
+    free: list[dict] = []
+    called: list[dict] = []
+    note = ""
+    if platform == "tokenharbor":
+        try:
+            free = await tokenharbor.page_catalog()
+        except Exception as exc:
+            note = f"官网目录页没读到：{str(exc)[:140]}"
+    if key:
+        try:
+            called = await tokenharbor.key_catalog(base, key)
+        except Exception as exc:
+            note = (note + "；" if note else "") + f"这个 Key 读不到模型：{str(exc)[:140]}"
+    models = tokenharbor.merge_catalogs(free, called)
+    if not models:
+        raise HTTPException(502, note or "这个上游没给出可用的模型列表")
+    with db() as conn:
+        conn.execute(
+            "UPDATE accounts SET models_json=?,status='connected',last_sync_at=?,last_error=?,updated_at=? WHERE id=?",
+            (json.dumps(models, ensure_ascii=False), now_iso(), note[:1000], now_iso(), int(row["id"])),
+        )
+    return account_public(get_account_row(int(row["id"])), include_catalog=True)
+
+
+async def add_relay_upstream(body: AccountIn) -> dict:
+    """Add a site the relay only forwards to: an address plus a key, no login flow."""
+    name = (body.label or body.email).strip() or "中转上游"
+    slug = re.sub(r"[^a-z0-9.]+", "-", name.lower()).strip("-.") or "relay"
+    handle = f"{slug}@relay"
+    existing = get_account_by_email(handle)
+    if existing:
+        return {"ok": True, "duplicate": True, "item": account_public(existing)}
+    now = now_iso()
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO accounts(email,password,label,auto_checkin,base_url,platform,api_key,
+                                    status,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            (handle, "", name[:120], 0, body.base_url.strip().rstrip("/")[:300],
+             platform_of(body.base_url), body.api_key.strip(), "pending_login", now, now),
+        )
+    row = get_account_by_email(handle)
+    try:
+        await relay_sync_account(int(row["id"]))
+    except Exception as exc:
+        update_account_error(int(row["id"]), str(exc))
+    return {"ok": True, "item": account_public(get_account_row(int(row["id"])))}
+
+
 @app.post("/api/accounts")
 async def add_account(body: AccountIn, admin: str = Depends(get_admin)):
-    email = body.email.strip().lower()
+    if body.base_url.strip() and platform_of(body.base_url) != "breezeblue":
+        return await add_relay_upstream(body)
+    email = (body.email or body.label).strip().lower()
     existing = get_account_by_email(email)
     if existing:
         return {"ok": True, "duplicate": True, "item": account_public(existing)}
@@ -973,6 +1071,8 @@ async def login_account(aid: int, admin: str = Depends(get_admin)):
 
 @app.post("/api/accounts/{aid}/sync")
 async def sync_account_endpoint(aid: int, admin: str = Depends(get_admin)):
+    if row_platform(get_account_row(aid)) != "breezeblue":
+        return {"ok": True, "item": await relay_sync_account(aid)}
     return {"ok": True, "item": await breezeblue_sync_account(aid)}
 
 
@@ -1089,7 +1189,7 @@ def relay_caller(request: Request) -> dict:
     bearer = str(request.headers.get("Authorization") or "").replace("Bearer ", "").strip()
     credential = str(request.headers.get("xi-api-key") or "").strip() or bearer
     if not credential:
-        raise HTTPException(401, "缺少凭证：带上门户给的 /v1 地址对应的 BreezeBlue Key")
+        raise HTTPException(401, "缺少凭证：带上后台给你的这个 /v1 地址对应的 Key")
     with db() as conn:
         session = conn.execute("SELECT username FROM sessions WHERE token=? AND expires_at>?", (credential, time.time())).fetchone()
     if session:
@@ -1109,14 +1209,14 @@ def resolve_relay_account(request: Request, caller: dict):
     if value:
         row = get_account_row(int(value))
         if not row:
-            raise HTTPException(404, "BreezeBlue 账户不存在")
+            raise HTTPException(404, "要找的账户不在这个后台里")
         return row
     with db() as conn:
         rows = conn.execute("SELECT id FROM accounts WHERE enabled=1 ORDER BY id LIMIT 2").fetchall()
     if len(rows) == 1:
         return get_account_row(int(rows[0]["id"]))
     if not rows:
-        raise HTTPException(404, "还没有已添加的 BreezeBlue 账户")
+        raise HTTPException(404, "还没有添加任何账户或中转上游")
     raise HTTPException(400, "多个账户时必须指定 account_id")
 
 
@@ -1124,32 +1224,42 @@ def resolve_relay_account(request: Request, caller: dict):
 async def relay_v1(rest: str, request: Request):
     caller = relay_caller(request)
     row = resolve_relay_account(request, caller)
-    if not row["api_key"]:
+    platform = row_platform(row)
+    label = PLATFORM_LABELS.get(platform, "上游")
+    if platform == "breezeblue" and not row["api_key"]:
         try:
             await breezeblue_auto_login(int(row["id"]), create_key=True)
         except Exception as exc:
             return JSONResponse({"detail": f"账户尚未生成可用 API Key：{exc}"}, status_code=409)
     row = get_account_row(int(row["id"]))
-    if not row or not row["api_key"]:
-        raise HTTPException(409, "BreezeBlue API Key 尚未生成")
+    if not row:
+        raise HTTPException(404, f"{label} 账户不存在")
     body = await request.body()
-    # Pass the caller's own headers through untouched; only fill in auth that we hold
-    # on their behalf (an admin session token is meaningless upstream).
+    # Pass the caller's own headers through untouched, and only swap in the credential
+    # we hold on their behalf: an admin session token is meaningless upstream, and each
+    # site is signed the way it expects. BreezeBlue reads xi-api-key, every
+    # OpenAI-shaped site just wants a bearer token.
     upstream_headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_HEADERS}
-    if caller["kind"] == "session":
-        upstream_headers["xi-api-key"] = str(row["api_key"])
-        upstream_headers["authorization"] = f"Bearer {row['api_key']}"
+    key = str(row["api_key"] or "")
+    if not key and platform == "breezeblue":
+        raise HTTPException(409, "BreezeBlue API Key 尚未生成")
+    if key and caller["kind"] == "session":
+        upstream_headers = {k: v for k, v in upstream_headers.items()
+                           if k.lower() not in ("xi-api-key", "authorization")}
+        if platform == "breezeblue":
+            upstream_headers["xi-api-key"] = key
+        upstream_headers["authorization"] = f"Bearer {key}"
     query = [(k, v) for k, v in request.query_params.multi_items() if k != "account_id"]
     client = make_client()
     try:
-        req = client.build_request(request.method, str(row["base_url"] or API_BASE_URL).rstrip("/") + request.url.path, headers=upstream_headers, params=query, content=body)
+        req = client.build_request(request.method, upstream_origin(row) + request.url.path, headers=upstream_headers, params=query, content=body)
         upstream = await client.send(req, stream=True)
     except breezeblue.BreezeBlueError as exc:
         await client.aclose()
         return JSONResponse({"detail": str(exc)}, status_code=exc.status_code or 502)
     except httpx.HTTPError as exc:
         await client.aclose()
-        return JSONResponse({"detail": f"无法连接 BreezeBlue：{exc}"}, status_code=502)
+        return JSONResponse({"detail": f"无法连接 {label}：{exc}"}, status_code=502)
 
     response_headers = {k: v for k, v in upstream.headers.items() if k.lower() not in HOP_HEADERS}
 

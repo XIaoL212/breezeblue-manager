@@ -128,6 +128,16 @@ function statusTag(status) {
 
 let relayItems = [];
 
+// A relay-only row is an upstream we forward to, not an account we sign in to, so
+// it has no credits, no daily reward and no login button.
+const PLATFORM_LABELS = { breezeblue: "BreezeBlue", tokenharbor: "Token Harbor", custom: "自定义上游" };
+
+function platformTag(a) {
+  const label = PLATFORM_LABELS[a.platform] || a.platform || "";
+  if (!a.relay_only || label === "BreezeBlue") return "";
+  return ` <span class="tag">${esc(label)}</span>`;
+}
+
 async function loadAccounts() {
   try {
     const accounts = await api("/accounts");
@@ -143,11 +153,16 @@ async function loadAccounts() {
       const catalog = (a.model_count || a.voice_count)
         ? `<span title="模型 ${a.model_count} 个 / 音色 ${a.voice_count} 个">模型 ${a.model_count} · 音色 ${a.voice_count}</span>`
         : "<span style='color:var(--muted)'>未同步</span>";
-      html += `<tr><td>${a.id}</td><td><div>${esc(a.email)}</div><small style='color:var(--muted)'>${esc(a.label || "")}</small></td><td>${statusTag(a.status)}</td><td>${Number(a.credits || 0).toLocaleString()}</td><td>${checkin}</td><td>${key}</td><td>${catalog}</td><td style='white-space:nowrap'>
-        <button class='btn ghost small' onclick='loginAccount(${a.id})'>登录</button>
-        <button class='btn ghost small' onclick='checkinAccount(${a.id})'>签到</button>
+      const relay = !!a.relay_only;
+      const who = relay
+        ? `<div>${esc(a.label || "")}</div><small style='color:var(--muted)'>${esc(a.base_url || "")}</small>`
+        : `<div>${esc(a.email)}</div><small style='color:var(--muted)'>${esc(a.label || "")}</small>`;
+      const na = "<span style='color:var(--muted)'>不适用</span>";
+      html += `<tr><td>${a.id}</td><td>${who}${platformTag(a)}</td><td>${statusTag(a.status)}</td><td>${relay ? na : Number(a.credits || 0).toLocaleString()}</td><td>${relay ? na : checkin}</td><td>${key}</td><td>${relay ? `可中转模型 ${a.model_count} 个` : catalog}</td><td style='white-space:nowrap'>
+        ${relay ? "" : `<button class='btn ghost small' onclick='loginAccount(${a.id})'>登录</button>`}
+        ${relay ? "" : `<button class='btn ghost small' onclick='checkinAccount(${a.id})'>签到</button>`}
+        ${relay ? "" : `<button class='btn ghost small' onclick='createKey(${a.id})'>Key</button>`}
         <button class='btn ghost small' onclick='syncAccount(${a.id})'>同步</button>
-        <button class='btn ghost small' onclick='createKey(${a.id})'>Key</button>
         <button class='btn ghost small' onclick='useRelay(${a.id})'>中转</button>
         <button class='btn danger small' onclick='deleteAccount(${a.id})'>删</button>
       </td></tr>`;
@@ -239,29 +254,44 @@ async function copyFullKey() {
 function showAddAccountModal() {
   const modal = document.getElementById("modal");
   modal.classList.remove("hidden");
-  document.getElementById("modalBox").innerHTML =
+  const box = document.getElementById("modalBox");
+  box.innerHTML =
     "<h3>添加账户</h3>" +
     "<form id='addAccountForm'>" +
-    "<label><span>备注</span><input name='label' placeholder='可选'></label>" +
-    "<label><span>邮箱</span><input name='email' required></label>" +
-    "<label><span>密码</span><input name='password' type='password' required></label>" +
-    "<label><span>自动签到</span><input name='auto_checkin' type='checkbox' checked></label>" +
+    "<label><span>类型</span><select id='addKind'><option value='breezeblue'>BreezeBlue 账户（要登录签到）</option><option value='relay'>只中转的上游（地址 + Key）</option></select></label>" +
+    "<label><span>名称/备注</span><input name='label' placeholder='可选'></label>" +
+    "<label class='only-breeze'><span>邮箱</span><input name='email'></label>" +
+    "<label class='only-breeze'><span>密码</span><input name='password' type='password'></label>" +
+    "<label class='only-breeze'><span>自动签到</span><input name='auto_checkin' type='checkbox' checked></label>" +
+    "<label class='only-relay' style='display:none'><span>上游地址</span><input name='base_url' placeholder='https://tokenharbor.ai/v1'></label>" +
+    "<label class='only-relay' style='display:none'><span>上游 Key</span><input name='api_key' type='password' placeholder='只浏览目录可留空'></label>" +
     "<div class='actions'><button class='btn ghost' type='button' onclick='closeModal()'>取消</button> <button class='btn primary' type='submit'>添加</button></div>" +
     "</form>";
-  document.getElementById("addAccountForm").addEventListener("submit", async function (e) {
+  const form = document.getElementById("addAccountForm");
+  const kindSel = document.getElementById("addKind");
+  // A hidden input that is still "required" blocks submit, so required travels with
+  // whichever type is showing.
+  function syncKind() {
+    const breeze = kindSel.value !== "relay";
+    form.querySelectorAll(".only-breeze, .only-relay").forEach(function (el) {
+      el.style.display = (el.classList.contains("only-breeze") === breeze) ? "" : "none";
+    });
+    form.querySelectorAll("[required]").forEach(function (el) { el.required = false; });
+    if (breeze) { form.email.required = true; form.password.required = true; }
+  }
+  kindSel.addEventListener("change", syncKind);
+  syncKind();
+  form.addEventListener("submit", async function (e) {
     e.preventDefault();
-    const form = e.target;
     try {
+      const relay = kindSel.value === "relay";
       await api("/accounts", {
         method: "POST",
-        body: JSON.stringify({
-          label: form.label.value.trim(),
-          email: form.email.value.trim(),
-          password: form.password.value,
-          auto_checkin: form.auto_checkin.checked,
-        }),
+        body: JSON.stringify(relay
+          ? { label: form.label.value.trim(), base_url: form.base_url.value.trim(), api_key: form.api_key.value.trim() }
+          : { label: form.label.value.trim(), email: form.email.value.trim(), password: form.password.value, auto_checkin: form.auto_checkin.checked }),
       });
-      toast("账户添加成功，正在后台登录、创建 Key 并签到", "ok");
+      toast(relay ? "上游已加入，正在拉它的模型目录" : "账户添加成功，正在后台登录、创建 Key 并签到", "ok");
       closeModal();
       switchView("accounts");
       loadAccounts();
@@ -573,19 +603,72 @@ async function refreshRelayCatalog() {
   }
 }
 
+// Every platform the relay fronts gets its own short list of endpoints worth trying,
+// plus the body shape that site expects: BreezeBlue wants model_id, an OpenAI-shaped
+// upstream wants model.
+const RELAY_PRESETS = {
+  breezeblue: [
+    { v: "/v1/balance", l: "查询余额" },
+    { v: "/v1/usage", l: "用量明细" },
+    { v: "/v1/models", l: "模型列表" },
+    { v: "/v1/voices", l: "音色列表" },
+    { v: "__tts__", l: "语音合成", method: "POST" },
+  ],
+  tokenharbor: [
+    { v: "/v1/models", l: "模型列表" },
+    { v: "/v1/chat/completions", l: "对话补全", method: "POST", modelKey: "model", body: function (m) {
+      return { model: m, messages: [{ role: "user", content: "你好，用一句话介绍你自己。" }] };
+    } },
+    { v: "/v1/embeddings", l: "向量化", method: "POST", modelKey: "model", body: function (m) {
+      return { model: m, input: "换成你要向量化的文本" };
+    } },
+  ],
+  custom: [
+    { v: "/v1/models", l: "模型列表" },
+    { v: "/v1/chat/completions", l: "对话补全", method: "POST", modelKey: "model", body: function (m) {
+      return { model: m, messages: [{ role: "user", content: "换成你要发送的内容" }] };
+    } },
+  ],
+};
+
+function relayRow() {
+  const id = document.getElementById("relayAccount").value;
+  return relayItems.find(function (a) { return String(a.id) === String(id); }) || {};
+}
+
+function relayPlatform() { return relayRow().platform || "breezeblue"; }
+
+function relayPresetList() { return RELAY_PRESETS[relayPlatform()] || RELAY_PRESETS.custom; }
+
+function relayPresetEntry() {
+  const value = document.getElementById("relayPreset").value;
+  return relayPresetList().find(function (p) { return p.v === value; }) || {};
+}
+
 async function loadRelayDefaults(preferId) {
   const sel = document.getElementById("relayAccount");
   if (!relayItems.length) {
     try { relayItems = await api("/accounts"); } catch (err) { toast(err.message, "err"); return; }
   }
   fillSelect("relayAccount", relayItems.map(function (a) {
-    return [String(a.id), `${a.label || a.email} · ${Number(a.credits || 0).toLocaleString()} 分 · ${a.checked_in_today ? "今日已签到" : "今日未签到"}`];
+    const tag = PLATFORM_LABELS[a.platform] || "";
+    return [String(a.id), a.relay_only
+      ? `${a.label || a.email} · ${tag} · 模型 ${a.model_count}`
+      : `${a.label || a.email} · ${Number(a.credits || 0).toLocaleString()} 分 · ${a.checked_in_today ? "今日已签到" : "今日未签到"}`];
   }), "还没有账户");
   const wanted = String(preferId || localStorage.getItem("bb_relay_account") || sel.options[0].value || "");
   if ([].some.call(sel.options, function (o) { return o.value === wanted; })) sel.value = wanted;
   localStorage.setItem("bb_relay_account", sel.value);
-  updateRelaySnippet();
+  const relay = !!relayRow().relay_only;
+  document.getElementById("relayVoiceLabel").style.display = relay ? "none" : "";
+  document.getElementById("relayHint").textContent = relay
+    ? `本地把 base_url 换成上面那个地址，鉴权用这个上游自己的 Key，请求会被原样转发到 ${PLATFORM_LABELS[relayPlatform()] || "上游"}。`
+    : "本地只要把 base_url 换成下面这个地址，鉴权照旧用该账户自己的 BreezeBlue Key，请求会被原样转发到 BreezeBlue，计费也走那个账户。";
+  fillSelect("relayPreset", relayPresetList().map(function (p) { return [p.v, p.l]; }), "没有预设");
+  applyRelayPreset();
   await refreshRelayCatalog();
+  // The catalog lands after the preset, so re-apply once to get the real model id in.
+  applyRelayPreset();
 }
 
 function useRelay(id) {
@@ -594,11 +677,10 @@ function useRelay(id) {
 }
 
 function applyRelayPreset() {
-  const preset = document.getElementById("relayPreset").value;
+  const entry = relayPresetEntry();
   const pathEl = document.getElementById("relayPath");
-  document.getElementById("relayMethod").value = "GET";
-  if (preset === "__tts__") {
-    document.getElementById("relayMethod").value = "POST";
+  document.getElementById("relayMethod").value = entry.method || "GET";
+  if (entry.v === "__tts__") {
     pathEl.value = "/v1/text-to-speech/" + (document.getElementById("relayVoice").value || "{voice_id}");
     writeRelayBody({
       text: "示例文本，换成你要合成的内容。",
@@ -609,8 +691,8 @@ function applyRelayPreset() {
     updateRelaySnippet();
     return;
   }
-  pathEl.value = preset;
-  writeRelayBody({});
+  pathEl.value = entry.v || "/v1/models";
+  writeRelayBody(entry.body ? entry.body(document.getElementById("relayModel").value) : {});
   updateRelaySnippet();
 }
 
@@ -618,7 +700,9 @@ function applyRelayModel() {
   const modelId = document.getElementById("relayModel").value;
   const obj = relayBodyObject();
   if (!obj) return;
-  if (modelId) obj.model_id = modelId; else delete obj.model_id;
+  const key = relayPresetEntry().modelKey || "model_id";
+  delete obj[key === "model" ? "model_id" : "model"];
+  if (modelId) obj[key] = modelId; else delete obj[key];
   writeRelayBody(obj);
   updateRelaySnippet();
 }
@@ -638,19 +722,20 @@ function updateRelaySnippet() {
   const method = document.getElementById("relayMethod").value;
   document.getElementById("relayBase").textContent = location.origin + "/v1";
   const raw = document.getElementById("relayBody").value.trim();
-  const id = document.getElementById("relayAccount").value;
-  const item = relayItems.find(function (a) { return String(a.id) === String(id); }) || {};
   const hasBody = ["POST", "PUT", "PATCH"].includes(method);
   const body = raw.replace(/\n\s+/g, " ").replace(/\s+/g, " ").trim();
   const parts = [`curl -X ${method} "${location.origin}${path}"`];
-  parts.push(`  -H "xi-api-key: ${item.api_key_masked || "<该账户的 BreezeBlue Key>"}"`);
+  const item = relayRow();
+  const bearer = (item.platform || "breezeblue") !== "breezeblue";
+  const cred = item.api_key_masked || `<该${bearer ? "上游" : "账户"}自己的 Key>`;
+  parts.push(bearer ? `  -H "Authorization: Bearer ${cred}"` : `  -H "xi-api-key: ${cred}"`);
   if (hasBody) {
     parts.push('  -H "Content-Type: application/json"');
     parts.push(`  -d '${(body && body !== "{}") ? body : "{}"}'`);
   }
   const curl = parts.map(function (p, i) { return i === parts.length - 1 ? p : p + " \\\\"; }).join("\n");
   document.getElementById("relaySnippet").value =
-    `# SDK 也一样：base_url = ${location.origin}/v1 ，api_key 用该账户的 Key\n` + curl;
+    `# SDK 也一样：base_url = ${location.origin}/v1 ，api_key 用${bearer ? "该上游自己的" : "该账户的"} Key\n` + curl;
 }
 
 async function sendRelay() {
