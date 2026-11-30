@@ -761,7 +761,23 @@ async def add_relay_upstream(body: AccountIn) -> dict:
     slug = re.sub(r"[^a-z0-9.]+", "-", name.lower()).strip("-.") or "relay"
     handle = f"{slug}@relay"
     existing = get_account_by_email(handle)
+    if not existing:
+        # Same address under a different label is still the same upstream.
+        with db() as conn:
+            existing = conn.execute("SELECT * FROM accounts WHERE base_url=? LIMIT 1",
+                                   (body.base_url.strip().rstrip("/")[:300],)).fetchone()
     if existing:
+        # Re-adding the same site with a key is how someone upgrades a browse-only
+        # row, so honour the new key instead of shrugging.
+        if body.api_key.strip() and body.api_key.strip() != str(existing["api_key"] or ""):
+            with db() as conn:
+                conn.execute("UPDATE accounts SET api_key=?,updated_at=? WHERE id=?",
+                             (body.api_key.strip(), now_iso(), int(existing["id"])))
+            try:
+                return {"ok": True, "updated": True, "item": await relay_sync_account(int(existing["id"]))}
+            except Exception as exc:
+                update_account_error(int(existing["id"]), str(exc))
+                return {"ok": True, "updated": True, "item": account_public(get_account_row(int(existing["id"])))}
         return {"ok": True, "duplicate": True, "item": account_public(existing)}
     now = now_iso()
     with db() as conn:
