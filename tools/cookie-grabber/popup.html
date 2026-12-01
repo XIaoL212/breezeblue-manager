@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { width: 660px; margin: 0; background: #0d1117; color: #d5dce5;
+         font: 12px/1.5 "Segoe UI", "Microsoft YaHei", sans-serif; }
+  header { display: flex; align-items: center; gap: 8px; padding: 10px 12px;
+           border-bottom: 1px solid #1e2630; }
+  header b { font-size: 13px; }
+  header span { color: #6c7683; }
+  .row { display: flex; gap: 6px; padding: 8px 12px; align-items: center; }
+  input, select { background: #161c24; color: #d5dce5; border: 1px solid #263140;
+                  border-radius: 6px; padding: 5px 7px; font: 12px/1.4 Consolas, monospace; }
+  input:focus, select:focus { outline: none; border-color: #3d7eff; }
+  #domain { flex: 1; min-width: 0; }
+  button { background: #1b2430; color: #cdd6e1; border: 1px solid #2b3745; border-radius: 6px;
+           padding: 5px 9px; cursor: pointer; font-size: 12px; white-space: nowrap; }
+  button:hover { background: #24303f; }
+  button.go { background: linear-gradient(90deg, #1f7a8c, #2f9e6f); color: #fff; border: 0; }
+  .verdict { margin: 0 12px 8px; padding: 7px 9px; border-radius: 6px; font-size: 11.5px;
+             background: #131a23; border-left: 3px solid #2f9e6f; }
+  .verdict.abs { border-left-color: #c98a1e; }
+  .verdict.none { border-left-color: #4a5563; color: #8a95a3; }
+  table { width: calc(100% - 24px); margin: 0 12px; border-collapse: collapse; }
+  th { text-align: left; color: #6c7683; font-weight: 600; padding: 4px 6px;
+       border-bottom: 1px solid #1e2630; font-size: 11px; }
+  td { padding: 5px 6px; border-bottom: 1px solid #161d26; vertical-align: top;
+       font-family: Consolas, monospace; font-size: 11px; word-break: break-all; }
+  tr:hover td { background: #131a23; }
+  .name { color: #7fd3b4; white-space: nowrap; }
+  .val { color: #b6c2cf; }
+  .val.shown { color: #e8eef5; }
+  .tag { font: 10px/1.4 sans-serif; padding: 0 4px; border-radius: 4px; margin-left: 4px; }
+  .tag.http { background: #21304a; color: #7fb0ee; }
+  .tag.sess { background: #3a2c18; color: #d8a552; }
+  .tag.store { background: #26203a; color: #a98ce0; }
+  .exp { color: #8a95a3; white-space: nowrap; }
+  .delta { color: #e6b450; }
+  .foot { display: flex; gap: 6px; padding: 8px 12px 12px; align-items: center; }
+  .hint { color: #6c7683; font-size: 11px; }
+  .empty { padding: 14px 12px; color: #7c8795; }
+</style>
+</head>
+<body>
+<header><b>渠道 Cookie 取值器</b><span id="stores"></span></header>
+
+<div class="row">
+  <input id="domain" list="sites" placeholder="站点域名，如 wispbyte.com">
+  <datalist id="sites"></datalist>
+  <select id="store" title="Cookie 存储区">
+    <option value="both">全部区域</option>
+    <option value="normal">仅普通窗口</option>
+    <option value="otr">仅 InPrivate</option>
+  </select>
+  <button class="go" id="read">读取</button>
+</div>
+
+<div class="verdict none" id="verdict">读取后这里会告诉你 Cookie 是滑动续期还是固定有效期。</div>
+
+<div id="body"></div>
+
+<div class="foot">
+  <button id="copyHdr">复制 Cookie 头</button>
+  <button id="copyJson">复制完整 JSON（推荐）</button>
+  <button id="wipe">清历史</button>
+  <span class="hint" id="hint"></span>
+</div>
+
+<script src="popup.js"></script>
+</body>
+</html>

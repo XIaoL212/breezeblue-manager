@@ -33,6 +33,7 @@ import breezeblue_snapshot as snapshot
 import breezeblue_s3 as s3
 import tokenharbor_client as tokenharbor
 import relay_access as access
+import wispbyte_client as wispbyte
 
 
 DATA_DIR = os.path.join(BASE_DIR, "data")
@@ -585,6 +586,23 @@ def init_db() -> None:
                 ts TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_relay_usage_key_ts ON relay_usage(key_id, ts);
+            CREATE TABLE IF NOT EXISTS platforms (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                label TEXT DEFAULT '',
+                origin TEXT DEFAULT '',
+                cookie TEXT NOT NULL DEFAULT '',
+                ticket_expires_at TEXT DEFAULT '',
+                account_json TEXT DEFAULT '{}',
+                servers_json TEXT DEFAULT '[]',
+                keepalive_days REAL DEFAULT 7,
+                enabled INTEGER DEFAULT 1,
+                status TEXT DEFAULT 'pending',
+                last_ping_at TEXT DEFAULT '',
+                last_error TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT DEFAULT ''
+            );
             """
         )
         pw_hash = hashlib.sha256(DEFAULT_ADMIN_PASSWORD.encode()).hexdigest()
@@ -709,17 +727,23 @@ async def lifespan(app: FastAPI):
             asyncio.create_task(process_new_account(int(row["id"])))
     task = asyncio.create_task(auto_checkin_loop())
     backup_task = asyncio.create_task(snapshot.snapshot_loop(DB_PATH))
+    fleet_task = asyncio.create_task(platform_keepalive_loop())
     try:
         yield
     finally:
         task.cancel()
         backup_task.cancel()
+        fleet_task.cancel()
         try:
             await task
         except asyncio.CancelledError:
             pass
         try:
             await backup_task
+        except asyncio.CancelledError:
+            pass
+        try:
+            await fleet_task
         except asyncio.CancelledError:
             pass
         # Flush the newest state so a redeploy never replays lost work.
@@ -1219,6 +1243,137 @@ async def get_stats(admin: str = Depends(get_admin)):
         total_credits = conn.execute("SELECT COALESCE(SUM(credits),0) FROM accounts").fetchone()[0]
         today_checkins = conn.execute("SELECT COUNT(*) FROM checkin_logs WHERE status='success' AND ts LIKE ?", (f"{today}%",)).fetchone()[0]
     return {"account_count": int(account_count), "total_credits": float(total_credits), "today_checkins": int(today_checkins)}
+
+
+class PlatformIn(BaseModel):
+    kind: str = "wispbyte"
+    label: str = ""
+    cookie: str = ""
+    origin: str = ""
+    keepalive_days: float = 7.0
+    enabled: bool = True
+
+
+def platform_public(row) -> dict:
+    """Shape a platforms row for the panel: who it is, and what it is running."""
+    account = json_load(row["account_json"], {})
+    servers = json_load(row["servers_json"], [])
+    cookie = str(row["cookie"] or "")
+    running = sum(1 for s in servers
+                  if str((s.get("resources") or {}).get("current_state") or "").lower() == "running")
+    return {
+        "id": int(row["id"]),
+        "kind": str(row["kind"]),
+        "label": str(row["label"] or account.get("username") or ""),
+        "username": str(account.get("username") or ""),
+        "email": mask_email(str(account.get("email") or "")),
+        "plan": str(account.get("plan") or ""),
+        "origin": str(row["origin"] or wispbyte.ORIGIN),
+        "status": str(row["status"] or "pending"),
+        "enabled": bool(row["enabled"]),
+        "has_ticket": wispbyte.has_ticket(cookie),
+        "cookie_masked": mask_secret(cookie),
+        "ticket_expires_at": str(row["ticket_expires_at"] or ""),
+        "ticket_left_hours": wispbyte.ticket_left(str(row["ticket_expires_at"] or "")),
+        "keepalive_days": float(row["keepalive_days"] or 7),
+        "last_ping_at": str(row["last_ping_at"] or ""),
+        "last_error": str(row["last_error"] or ""),
+        "servers": servers,
+        "server_count": len(servers),
+        "running_count": running,
+    }
+
+
+async def platform_ping(pid: int) -> dict:
+    """One authenticated call: reads the fleet back and keeps the slid ticket."""
+    with db() as conn:
+        row = conn.execute("SELECT * FROM platforms WHERE id=?", (pid,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="没有这个平台")
+    cookie = wispbyte.normalize_cookie(str(row["cookie"] or ""))
+    try:
+        seen = await wispbyte.fetch_account(cookie, str(row["origin"] or wispbyte.ORIGIN))
+    except wispbyte.WispByteError as exc:
+        message = str(exc)[:300]
+        with db() as conn:
+            conn.execute("UPDATE platforms SET status='expired', last_error=?, updated_at=? WHERE id=?",
+                         (message, now_iso(), pid))
+        raise HTTPException(status_code=502, detail=message)
+    account = {**(seen.get("user") or {}), "plan": seen.get("plan") or "free"}
+    stamp = now_iso()
+    ticket = seen.get("ticket_expires_at") or str(row["ticket_expires_at"] or "")
+    with db() as conn:
+        conn.execute(
+            """UPDATE platforms SET cookie=?, ticket_expires_at=?, account_json=?, servers_json=?,
+               status='active', last_ping_at=?, last_error='', updated_at=? WHERE id=?""",
+            (seen["cookie"], ticket, json.dumps(account, ensure_ascii=False),
+             json.dumps(seen["servers"], ensure_ascii=False), stamp, stamp, pid))
+    with db() as conn:
+        return platform_public(conn.execute("SELECT * FROM platforms WHERE id=?", (pid,)).fetchone())
+
+
+@app.get("/api/platforms")
+async def list_platforms(admin: str = Depends(get_admin)):
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM platforms ORDER BY id").fetchall()
+    return {"ok": True, "items": [platform_public(r) for r in rows]}
+
+
+@app.post("/api/platforms")
+async def add_platform(body: PlatformIn, admin: str = Depends(get_admin)):
+    cookie = wispbyte.normalize_cookie(body.cookie)
+    if not wispbyte.has_ticket(cookie):
+        raise HTTPException(status_code=400,
+                            detail="贴进来的内容里没有 connect.sid 会话票据，整段 Cookie 原样贴就行")
+    with db() as conn:
+        cur = conn.execute(
+            """INSERT INTO platforms(kind,label,origin,cookie,keepalive_days,enabled,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            (body.kind.strip() or "wispbyte", body.label.strip()[:120],
+             (body.origin.strip() or wispbyte.ORIGIN).rstrip("/"), cookie,
+             float(body.keepalive_days or 7), 1 if body.enabled else 0, now_iso(), now_iso()))
+        pid = int(cur.lastrowid or conn.execute("SELECT MAX(id) AS id FROM platforms").fetchone()["id"])
+    return {"ok": True, "item": await platform_ping(pid)}
+
+
+@app.post("/api/platforms/{pid}/ping")
+async def ping_platform(pid: int, admin: str = Depends(get_admin)):
+    return {"ok": True, "item": await platform_ping(pid)}
+
+
+@app.delete("/api/platforms/{pid}")
+async def delete_platform(pid: int, admin: str = Depends(get_admin)):
+    with db() as conn:
+        cur = conn.execute("DELETE FROM platforms WHERE id=?", (pid,))
+    if not cur.rowcount:
+        raise HTTPException(status_code=404, detail="没有这个平台")
+    return {"ok": True}
+
+
+async def platform_keepalive_loop() -> None:
+    """Wake each enabled platform on its own schedule so its ticket never expires."""
+    while True:
+        try:
+            with db() as conn:
+                rows = conn.execute("SELECT id,last_ping_at,keepalive_days FROM platforms WHERE enabled=1").fetchall()
+            for row in rows:
+                last = str(row["last_ping_at"] or "")
+                age = 1e9
+                if last:
+                    try:
+                        age = (datetime.now(timezone.utc) - datetime.fromisoformat(last)).total_seconds() / 86400
+                    except ValueError:
+                        age = 1e9
+                if age >= float(row["keepalive_days"] or 7):
+                    try:
+                        await platform_ping(int(row["id"]))
+                    except HTTPException as exc:
+                        print(f"platform-keepalive-skipped: {exc.detail}", flush=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print("platform-keepalive-failed", repr(exc), flush=True)
+        await asyncio.sleep(3600)
 
 
 @app.get("/api/backup")

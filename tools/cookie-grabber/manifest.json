@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "渠道 Cookie 取值器",
+  "version": "1.0.0",
+  "description": "读取当前浏览器（含 InPrivate）里某个站点的登录 Cookie，连同有效期一起复制出去。",
+  "permissions": ["cookies", "storage", "clipboardWrite"],
+  "host_permissions": ["<all_urls>"],
+  "action": {
+    "default_title": "渠道 Cookie 取值器",
+    "default_popup": "popup.html"
+  }
+}

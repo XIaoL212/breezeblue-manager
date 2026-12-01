@@ -96,6 +96,7 @@ function switchView(name) {
     voice: ["音色工坊", "上传音频或视频克隆声音，或按描述生成新音色"],
     relay: ["API 中转", "本地把 base_url 指到这里，鉴权照旧用该账户的 Key"],
     keys: ["中转密钥", "本后台发出去的 Key：限定渠道、模型和额度"],
+    fleet: ["服务器平台", "别人家的托管平台：贴 Cookie 自动保活，机器状态一眼看到"],
     logs: ["签到日志", "最近签到记录"],
     backup: ["数据备份", "账户与签到数据定期快照到对象存储，重启后自动回灌"],
   };
@@ -106,6 +107,7 @@ function switchView(name) {
   if (name === "logs") loadLogs();
   if (name === "relay") loadRelayDefaults();
   if (name === "keys") loadKeys();
+  if (name === "fleet") loadFleet();
   if (name === "voice") loadVoiceWorkbench();
   if (name === "backup") loadBackup();
 }
@@ -1095,6 +1097,7 @@ document.getElementById("refreshBtn").addEventListener("click", function () {
 document.getElementById("refreshLogsBtn").addEventListener("click", loadLogs);
 document.getElementById("addAccountBtn").addEventListener("click", showAddAccountModal);
 document.getElementById("addKeyBtn").addEventListener("click", showAddKeyModal);
+document.getElementById("addPlatformBtn").addEventListener("click", addPlatform);
 document.getElementById("keyBase").addEventListener("click", function () { copyText(this.textContent, "已复制，本地把 base_url 填成它就行"); });
 document.getElementById("addAccountBtn2").addEventListener("click", showAddAccountModal);
 document.getElementById("sendRelayBtn").addEventListener("click", sendRelay);
@@ -1138,6 +1141,164 @@ document.getElementById("relayBase").addEventListener("click", async function (e
   box.remove();
   toast("已复制，本地把 base_url 填成它就等于走我们中转", "ok");
 });
+
+// --- 服务器平台：贴一次 Cookie，后台替它保活，机器状态一眼看到 ----------------
+
+let fleetItems = [];
+
+const KIND_LABELS = { wispbyte: "WispByte" };
+const STATE_LABELS = {
+  running: "运行中", offline: "已停机", starting: "启动中", stopping: "停止中",
+  installing: "安装中", loading: "装载中", suspended: "已暂停", archived: "已封存",
+};
+
+function stateTag(state) {
+  const s = String(state || "").toLowerCase();
+  const cls = (s === "running") ? "success"
+    : (s === "offline" || s === "suspended" || s === "archived") ? "danger" : "warning";
+  return `<span class="tag ${cls}">${esc(STATE_LABELS[s] || s || "未知")}</span>`;
+}
+
+function uptimeText(sec) {
+  const v = Number(sec || 0);
+  if (v <= 0) return "—";
+  const d = Math.floor(v / 86400), h = Math.floor((v % 86400) / 3600), m = Math.floor((v % 3600) / 60);
+  return d ? `${d} 天 ${h} 小时` : (h ? `${h} 小时 ${m} 分` : `${m} 分`);
+}
+
+function ticketText(hours) {
+  const h = Number(hours || 0);
+  if (!h || h < 0) return "已过期";
+  return h < 48 ? `${Math.round(h)} 小时` : `${(h / 24).toFixed(1)} 天`;
+}
+
+function bytesText(n) {
+  const v = Number(n || 0);
+    if (v <= 0) return "—";
+  if (v >= 1073741824) return (v / 1073741824).toFixed(1) + " GB";
+  if (v >= 1048576) return (v / 1048576).toFixed(0) + " MB";
+  return (v / 1024).toFixed(0) + " KB";
+}
+
+function renderFleet() {
+  const pHead = ["平台 / 账号", "登录态", "机器", "票据还能撑", "上次保活", "自动保活", "操作"];
+  const pt = document.getElementById("platformTable");
+  if (!fleetItems.length) {
+    pt.innerHTML = `<tr><td colspan='${pHead.length}' style='text-align:center;color:var(--muted);padding:30px'>还没接入托管平台，点右上角加一个</td></tr>`;
+  } else {
+    let html = "<thead><tr>" + pHead.map(function (h) { return `<th>${h}</th>`; }).join("") + "</tr></thead><tbody>";
+    for (const it of fleetItems) {
+      const st = it.status === "active" ? '<span class="tag success">正常</span>'
+        : it.status === "expired" ? '<span class="tag danger">已失效</span>' : '<span class="tag">未验证</span>';
+      const left = Number(it.ticket_left_hours || 0);
+      const leftHtml = (left > 0 && left < 72) ? `<span style='color:#f0b429'>${ticketText(left)}</span>`
+        : (left > 0 ? ticketText(left) : "<span style='color:#ff6b6b'>已过期</span>");
+      html += `<tr><td><div>${esc(it.label || KIND_LABELS[it.kind] || it.kind)}</div>`
+        + `<small style='color:var(--muted)'>${esc(KIND_LABELS[it.kind] || it.kind)} · ${esc(it.email || it.username || "")}</small></td>`
+        + `<td>${st}${it.last_error ? `<br><small style='color:var(--muted)'>${esc(String(it.last_error).slice(0, 24))}</small>` : ""}</td>`
+        + `<td>${Number(it.running_count || 0)}/${Number(it.server_count || 0)} 在跑</td>`
+        + `<td>${leftHtml}</td>`
+        + `<td>${esc(String(it.last_ping_at || "—").replace("T", " ").slice(0, 16))}</td>`
+        + `<td>每 ${Number(it.keepalive_days || 7)} 天</td>`
+        + `<td style='white-space:nowrap'><button class='btn ghost small' onclick='pingPlatform(${it.id})'>保活一次</button>`
+        + ` <button class='btn danger small' onclick='deletePlatform(${it.id})'>删</button></td></tr>`;
+    }
+    pt.innerHTML = html + "</tbody>";
+  }
+
+  const sHead = ["名称", "状态", "运行时长", "CPU", "内存", "磁盘", "限额", "归属"];
+  const ft = document.getElementById("fleetTable");
+  const rows = [];
+  fleetItems.forEach(function (it) {
+    (it.servers || []).forEach(function (s) { rows.push([it, s]); });
+  });
+  if (!rows.length) {
+    ft.innerHTML = `<tr><td colspan='${sHead.length}' style='text-align:center;color:var(--muted);padding:30px'>还没有机器，或者上面的平台登录态已经失效</td></tr>`;
+    return;
+  }
+  let sh = "<thead><tr>" + sHead.map(function (h) { return `<th>${h}</th>`; }).join("") + "</tr></thead><tbody>";
+  for (const pair of rows) {
+    const it = pair[0], s = pair[1];
+    const r = s.resources || {};
+    const lim = s.limits || {};
+    sh += `<tr><td><div>${esc(s.name || s.identifier)}</div><small style='color:var(--muted)'>${esc(String(s.identifier || ""))} · ${esc(s.egg || "")}</small></td>`
+      + `<td>${stateTag((r.current_state || s.status || (s.suspended ? "suspended" : "")))}</td>`
+      + `<td>${esc(uptimeText(s.uptime))}</td>`
+      + `<td>${r.cpu_absolute ? Number(r.cpu_absolute).toFixed(1) + "%" : "—"}</td>`
+      + `<td>${bytesText(r.memory_bytes)}<br><small style='color:var(--muted)'>上限 ${Number(lim.memory || 0)} MB</small></td>`
+      + `<td>${bytesText(r.disk_bytes)}<br><small style='color:var(--muted)'>上限 ${Number(lim.disk || 0)} MB</small></td>`
+      + `<td>${Number(lim.cpu || 0)}% CPU</td>`
+      + `<td>${esc(it.label || KIND_LABELS[it.kind] || it.kind)}<br><small style='color:var(--muted)'>${esc(s.source || "")}</small></td></tr>`;
+  }
+  ft.innerHTML = sh + "</tbody>";
+}
+
+async function loadFleet() {
+  try {
+    const data = await api("/platforms");
+    fleetItems = data.items || [];
+    renderFleet();
+  } catch (err) {
+    toast(err.message, "err");
+  }
+}
+
+function addPlatform() {
+  const modal = document.getElementById("modal");
+  modal.classList.remove("hidden");
+  document.getElementById("modalBox").classList.add("wide");
+  document.getElementById("modalBox").innerHTML =
+    "<h3>接入一个托管平台</h3>" +
+    "<label><span>起个名字</span><input id='pfLabel' placeholder='比如：WispByte 二号机'></label>" +
+    "<label><span>平台地址</span><input id='pfOrigin' value='https://wispbyte.com'></label>" +
+    "<label><span>登录后整段 Cookie（原样贴就行，会自动挑出会话票据）</span>" +
+    "<textarea id='pfCookie' rows='5' style='width:100%;min-height:110px;font-family:ui-monospace,monospace' placeholder='connect.sid=...; 其他也一起贴没关系'></textarea></label>" +
+    "<label><span>隔多少天自动保活一次</span><input id='pfDays' type='number' value='7' min='1' step='1'></label>" +
+    "<p style='color:var(--muted);font-size:12.5px'>WispByte 的票据是滑动的：每打一次请求就往后推 15 天，所以一周一次绰绰有余。</p>" +
+    "<div class='actions'><button class='btn ghost' onclick='closeModal()'>取消</button>" +
+    "<button class='btn primary' onclick='savePlatform()'>加上并验一次</button></div>";
+}
+
+async function savePlatform() {
+  try {
+    const item = await api("/platforms", {
+      method: "POST",
+      body: JSON.stringify({
+        label: document.getElementById("pfLabel").value.trim(),
+        origin: document.getElementById("pfOrigin").value.trim(),
+        cookie: document.getElementById("pfCookie").value.trim(),
+        keepalive_days: Number(document.getElementById("pfDays").value || 7),
+      }),
+    });
+    closeModal();
+    document.getElementById("modalBox").classList.remove("wide");
+    toast((item.item ? (item.item.username || "平台") : "平台") + " 已经接上了", "ok");
+    loadFleet();
+  } catch (err) {
+    toast(err.message, "err");
+  }
+}
+
+async function pingPlatform(id) {
+  try {
+    const data = await api(`/platforms/${id}/ping`, { method: "POST" });
+    toast("已保活，票据还能撑 " + ticketText((data.item || {}).ticket_left_hours), "ok");
+    loadFleet();
+  } catch (err) {
+    toast(err.message, "err");
+  }
+}
+
+async function deletePlatform(id) {
+  if (!confirm("确定不再管这台了？")) return;
+  try {
+    await api(`/platforms/${id}`, { method: "DELETE" });
+    toast("已移除", "ok");
+    loadFleet();
+  } catch (err) {
+    toast(err.message, "err");
+  }
+}
 
 function updateClock() {
   document.getElementById("clock").textContent = new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });

@@ -74,6 +74,16 @@ class _Result:
     def fetchall(self):
         return [row if isinstance(row, Row) else Row(row) for row in self._cursor.fetchall()]
 
+    @property
+    def rowcount(self) -> int:
+        return int(getattr(self._cursor, "rowcount", 0) or 0)
+
+    @property
+    def lastrowid(self):
+        # sqlite3.Cursor carries this, psycopg's does not, so Postgres callers
+        # read the inserted row back instead.
+        return getattr(self._cursor, "lastrowid", None)
+
 
 class _Conn:
     """Drop-in stand-in for sqlite3.Connection's transaction protocol."""
