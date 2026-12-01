@@ -1350,6 +1350,25 @@ async def delete_platform(pid: int, admin: str = Depends(get_admin)):
     return {"ok": True}
 
 
+@app.post("/api/platforms/{pid}/handoff")
+async def platform_handoff(pid: int, request: Request, admin: str = Depends(get_admin)):
+    """Hand out a short-lived, already-authorized link into one platform's own console.
+
+    Opening /p/<id> bare still asks for a login; arriving here from our console
+    rides on a fifteen-minute ticket, so the operator never re-authenticates.
+    """
+    with db() as conn:
+        row = conn.execute("SELECT id, origin FROM platforms WHERE id=?", (pid,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="没有这个平台")
+    ticket = secrets.token_urlsafe(32)
+    with db() as conn:
+        conn.execute("INSERT INTO sessions(token,username,expires_at) VALUES(?,?,?)",
+                     (ticket, admin, time.time() + 900))
+    return {"ok": True, "panel_url": str(row["origin"] or ""),
+            "url": f"{public_origin(request)}/p/{pid}?t={ticket}"}
+
+
 async def platform_keepalive_loop() -> None:
     """Wake each enabled platform on its own schedule so its ticket never expires."""
     while True:
@@ -1714,4 +1733,10 @@ async def relay_v1(rest: str, request: Request):
 
 @app.get("/")
 async def index():
+    return FileResponse(os.path.join(STATIC_DIR, "index.html"))
+
+
+@app.get("/p/{pid}")
+async def platform_console(pid: int):
+    """The same console, opened on one platform. Authorization still required."""
     return FileResponse(os.path.join(STATIC_DIR, "index.html"))

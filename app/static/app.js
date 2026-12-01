@@ -1145,6 +1145,7 @@ document.getElementById("relayBase").addEventListener("click", async function (e
 // --- 服务器平台：贴一次 Cookie，后台替它保活，机器状态一眼看到 ----------------
 
 let fleetItems = [];
+let fleetFilter = 0;
 
 const KIND_LABELS = { wispbyte: "WispByte" };
 const STATE_LABELS = {
@@ -1183,24 +1184,27 @@ function bytesText(n) {
 function renderFleet() {
   const pHead = ["平台 / 账号", "登录态", "机器", "票据还能撑", "上次保活", "自动保活", "操作"];
   const pt = document.getElementById("platformTable");
-  if (!fleetItems.length) {
+  const items = fleetFilter ? fleetItems.filter(function (x) { return Number(x.id) === fleetFilter; }) : fleetItems;
+  if (!items.length) {
     pt.innerHTML = `<tr><td colspan='${pHead.length}' style='text-align:center;color:var(--muted);padding:30px'>还没接入托管平台，点右上角加一个</td></tr>`;
   } else {
     let html = "<thead><tr>" + pHead.map(function (h) { return `<th>${h}</th>`; }).join("") + "</tr></thead><tbody>";
-    for (const it of fleetItems) {
+    for (const it of items) {
       const st = it.status === "active" ? '<span class="tag success">正常</span>'
         : it.status === "expired" ? '<span class="tag danger">已失效</span>' : '<span class="tag">未验证</span>';
       const left = Number(it.ticket_left_hours || 0);
       const leftHtml = (left > 0 && left < 72) ? `<span style='color:#f0b429'>${ticketText(left)}</span>`
         : (left > 0 ? ticketText(left) : "<span style='color:#ff6b6b'>已过期</span>");
       html += `<tr><td><div>${esc(it.label || KIND_LABELS[it.kind] || it.kind)}</div>`
-        + `<small style='color:var(--muted)'>${esc(KIND_LABELS[it.kind] || it.kind)} · ${esc(it.email || it.username || "")}</small></td>`
+        + `<small style='color:var(--muted)'>${esc(KIND_LABELS[it.kind] || it.kind)} · ${esc(it.email || it.username || "")}</small>`
+        + `<small style='color:var(--muted);display:block'>后台 ${esc(it.origin || "")}</small></td>`
         + `<td>${st}${it.last_error ? `<br><small style='color:var(--muted)'>${esc(String(it.last_error).slice(0, 24))}</small>` : ""}</td>`
         + `<td>${Number(it.running_count || 0)}/${Number(it.server_count || 0)} 在跑</td>`
         + `<td>${leftHtml}</td>`
         + `<td>${esc(String(it.last_ping_at || "—").replace("T", " ").slice(0, 16))}</td>`
         + `<td>每 ${Number(it.keepalive_days || 7)} 天</td>`
         + `<td style='white-space:nowrap'><button class='btn ghost small' onclick='pingPlatform(${it.id})'>保活一次</button>`
+        + ` <button class='btn ghost small' onclick='openPanel(${it.id})'>后台</button>`
         + ` <button class='btn danger small' onclick='deletePlatform(${it.id})'>删</button></td></tr>`;
     }
     pt.innerHTML = html + "</tbody>";
@@ -1209,7 +1213,7 @@ function renderFleet() {
   const sHead = ["名称", "状态", "运行时长", "CPU", "内存", "磁盘", "限额", "归属"];
   const ft = document.getElementById("fleetTable");
   const rows = [];
-  fleetItems.forEach(function (it) {
+  items.forEach(function (it) {
     (it.servers || []).forEach(function (s) { rows.push([it, s]); });
   });
   if (!rows.length) {
@@ -1289,6 +1293,15 @@ async function pingPlatform(id) {
   }
 }
 
+async function openPanel(id) {
+  try {
+    const data = await api(`/platforms/${id}/handoff`, { method: "POST" });
+    window.open(data.url, "_blank", "noopener");
+  } catch (err) {
+    toast(err.message, "err");
+  }
+}
+
 async function deletePlatform(id) {
   if (!confirm("确定不再管这台了？")) return;
   try {
@@ -1306,5 +1319,13 @@ function updateClock() {
 setInterval(updateClock, 1000);
 updateClock();
 
-if (token) showDashboard();
+// Opened as /p/<id> from a handoff link: ride on the short-lived ticket we were
+// handed and show just that one platform. Without it, this is the normal console.
+const embedded = location.pathname.match(/^\/p\/(\d+)\/?$/);
+if (embedded) {
+  fleetFilter = Number(embedded[1]);
+  const handed = new URLSearchParams(location.search).get("t");
+  if (handed) token = handed;
+  if (token) { showDashboard(); switchView("fleet"); } else showLogin();
+} else if (token) showDashboard();
 else showLogin();
