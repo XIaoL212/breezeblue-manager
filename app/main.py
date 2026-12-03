@@ -51,6 +51,9 @@ SESSION_TTL = float(os.environ.get("BREEZEBLUE_SESSION_TTL", "86400"))
 # An entry only overrides it when it stores its own fixed token.
 HANDOFF_SECRET = os.environ.get("XL_HANDOFF_SECRET", "xl-handoff-2026")
 HANDOFF_WINDOW = int(os.environ.get("XL_HANDOFF_WINDOW", "900"))
+# The console we run on the second box, listed on first boot so the entry is
+# never blank and never has to be typed by hand.
+DEFAULT_CONSOLE = os.environ.get("XLVPS_CONSOLE_URL", "https://xlvps.freesrv.com")
 # Never forwarded as-is: host would point upstream at our own domain, and the rest
 # are per-hop framing headers that httpx recomputes.
 HOP_HEADERS = {"connection", "keep-alive", "transfer-encoding", "content-encoding",
@@ -614,6 +617,9 @@ def init_db() -> None:
             conn.execute("UPDATE admins SET password_hash=? WHERE username=?", (pw_hash, DEFAULT_ADMIN))
         else:
             conn.execute("INSERT INTO admins(username,password_hash,created_at) VALUES(?,?,?)", (DEFAULT_ADMIN, pw_hash, now_iso()))
+        if not conn.execute("SELECT id FROM consoles LIMIT 1").fetchone():
+            conn.execute("INSERT INTO consoles(name,url,token,enabled,created_at) VALUES(?,?,?,1,?)",
+                         ("二号机", DEFAULT_CONSOLE, "", now_iso()))
     ensure_columns()
     return seed_accounts_from_env()
 

@@ -147,7 +147,8 @@ async def _prune() -> int:
     return len(stale)
 
 
-INTERVAL = float(os.environ.get("BREEZEBLUE_SNAPSHOT_INTERVAL", "10800"))
+# 对象存储有每日写入上限，四小时一次比三小时一次省下一截配额。
+INTERVAL = float(os.environ.get("BREEZEBLUE_SNAPSHOT_INTERVAL", "14400"))
 
 
 async def snapshot_loop(db_path: str) -> None:
