@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -33,7 +34,6 @@ import breezeblue_snapshot as snapshot
 import breezeblue_s3 as s3
 import tokenharbor_client as tokenharbor
 import relay_access as access
-import wispbyte_client as wispbyte
 
 
 DATA_DIR = os.path.join(BASE_DIR, "data")
@@ -46,6 +46,11 @@ API_BASE_URL = os.environ.get("BREEZEBLUE_API_BASE_URL", "https://api.breeze.blu
 WEB_BASE_URL = os.environ.get("BREEZEBLUE_SESSION_API_BASE_URL", API_BASE_URL).rstrip("/")
 REQUEST_TIMEOUT = float(os.environ.get("BREEZEBLUE_TIMEOUT", "90"))
 SESSION_TTL = float(os.environ.get("BREEZEBLUE_SESSION_TTL", "86400"))
+# Jumping into another console should not ask for a second login: both sides hold
+# the same secret and derive the same rolling ticket, refreshed every 15 minutes.
+# An entry only overrides it when it stores its own fixed token.
+HANDOFF_SECRET = os.environ.get("XL_HANDOFF_SECRET", "xl-handoff-2026")
+HANDOFF_WINDOW = int(os.environ.get("XL_HANDOFF_WINDOW", "900"))
 # Never forwarded as-is: host would point upstream at our own domain, and the rest
 # are per-hop framing headers that httpx recomputes.
 HOP_HEADERS = {"connection", "keep-alive", "transfer-encoding", "content-encoding",
@@ -61,6 +66,13 @@ def platform_of(base_url: str) -> str:
 
 
 PLATFORM_LABELS = {"breezeblue": "BreezeBlue", "tokenharbor": "Token Harbor", "custom": "自定义上游"}
+
+
+def handoff_ticket() -> str:
+    """The current rolling ticket: window.signature, recomputable by the other side."""
+    window = int(time.time() // HANDOFF_WINDOW)
+    digest = hmac.new(HANDOFF_SECRET.encode(), str(window).encode(), hashlib.sha256).hexdigest()[:24]
+    return f"{window}.{digest}"
 
 
 def row_platform(row) -> str:
@@ -586,22 +598,13 @@ def init_db() -> None:
                 ts TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_relay_usage_key_ts ON relay_usage(key_id, ts);
-            CREATE TABLE IF NOT EXISTS platforms (
+            CREATE TABLE IF NOT EXISTS consoles (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                kind TEXT NOT NULL,
-                label TEXT DEFAULT '',
-                origin TEXT DEFAULT '',
-                cookie TEXT NOT NULL DEFAULT '',
-                ticket_expires_at TEXT DEFAULT '',
-                account_json TEXT DEFAULT '{}',
-                servers_json TEXT DEFAULT '[]',
-                keepalive_days REAL DEFAULT 7,
+                name TEXT NOT NULL,
+                url TEXT NOT NULL DEFAULT '',
+                token TEXT DEFAULT '',
                 enabled INTEGER DEFAULT 1,
-                status TEXT DEFAULT 'pending',
-                last_ping_at TEXT DEFAULT '',
-                last_error TEXT DEFAULT '',
-                created_at TEXT NOT NULL,
-                updated_at TEXT DEFAULT ''
+                created_at TEXT NOT NULL
             );
             """
         )
@@ -727,23 +730,17 @@ async def lifespan(app: FastAPI):
             asyncio.create_task(process_new_account(int(row["id"])))
     task = asyncio.create_task(auto_checkin_loop())
     backup_task = asyncio.create_task(snapshot.snapshot_loop(DB_PATH))
-    fleet_task = asyncio.create_task(platform_keepalive_loop())
     try:
         yield
     finally:
         task.cancel()
         backup_task.cancel()
-        fleet_task.cancel()
         try:
             await task
         except asyncio.CancelledError:
             pass
         try:
             await backup_task
-        except asyncio.CancelledError:
-            pass
-        try:
-            await fleet_task
         except asyncio.CancelledError:
             pass
         # Flush the newest state so a redeploy never replays lost work.
@@ -1245,154 +1242,90 @@ async def get_stats(admin: str = Depends(get_admin)):
     return {"account_count": int(account_count), "total_credits": float(total_credits), "today_checkins": int(today_checkins)}
 
 
-class PlatformIn(BaseModel):
-    kind: str = "wispbyte"
-    label: str = ""
-    cookie: str = ""
-    origin: str = ""
-    keepalive_days: float = 7.0
-    enabled: bool = True
+class ConsoleIn(BaseModel):
+    name: str | None = None
+    url: str | None = None
+    token: str | None = None
+    enabled: bool | None = None
 
 
-def platform_public(row) -> dict:
-    """Shape a platforms row for the panel: who it is, and what it is running."""
-    account = json_load(row["account_json"], {})
-    servers = json_load(row["servers_json"], [])
-    cookie = str(row["cookie"] or "")
-    running = sum(1 for s in servers
-                  if str((s.get("resources") or {}).get("current_state") or "").lower() == "running")
+def console_public(row) -> dict:
+    """One of the other backends we link to, shaped for the entry list."""
     return {
         "id": int(row["id"]),
-        "kind": str(row["kind"]),
-        "label": str(row["label"] or account.get("username") or ""),
-        "username": str(account.get("username") or ""),
-        "email": mask_email(str(account.get("email") or "")),
-        "plan": str(account.get("plan") or ""),
-        "origin": str(row["origin"] or wispbyte.ORIGIN),
-        "status": str(row["status"] or "pending"),
+        "name": str(row["name"] or ""),
+        "url": str(row["url"] or ""),
         "enabled": bool(row["enabled"]),
-        "has_ticket": wispbyte.has_ticket(cookie),
-        "cookie_masked": mask_secret(cookie),
-        "ticket_expires_at": str(row["ticket_expires_at"] or ""),
-        "ticket_left_hours": wispbyte.ticket_left(str(row["ticket_expires_at"] or "")),
-        "keepalive_days": float(row["keepalive_days"] or 7),
-        "last_ping_at": str(row["last_ping_at"] or ""),
-        "last_error": str(row["last_error"] or ""),
-        "servers": servers,
-        "server_count": len(servers),
-        "running_count": running,
+        "carries_token": bool(str(row["token"] or "")),
+        "auth_mode": "固定令牌" if str(row["token"] or "") else "共用口令的滚动票",
     }
 
 
-async def platform_ping(pid: int) -> dict:
-    """One authenticated call: reads the fleet back and keeps the slid ticket."""
+@app.get("/api/consoles")
+async def list_consoles(admin: str = Depends(get_admin)):
     with db() as conn:
-        row = conn.execute("SELECT * FROM platforms WHERE id=?", (pid,)).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="没有这个平台")
-    cookie = wispbyte.normalize_cookie(str(row["cookie"] or ""))
-    try:
-        seen = await wispbyte.fetch_account(cookie, str(row["origin"] or wispbyte.ORIGIN))
-    except wispbyte.WispByteError as exc:
-        message = str(exc)[:300]
-        with db() as conn:
-            conn.execute("UPDATE platforms SET status='expired', last_error=?, updated_at=? WHERE id=?",
-                         (message, now_iso(), pid))
-        raise HTTPException(status_code=502, detail=message)
-    account = {**(seen.get("user") or {}), "plan": seen.get("plan") or "free"}
-    stamp = now_iso()
-    ticket = seen.get("ticket_expires_at") or str(row["ticket_expires_at"] or "")
-    with db() as conn:
-        conn.execute(
-            """UPDATE platforms SET cookie=?, ticket_expires_at=?, account_json=?, servers_json=?,
-               status='active', last_ping_at=?, last_error='', updated_at=? WHERE id=?""",
-            (seen["cookie"], ticket, json.dumps(account, ensure_ascii=False),
-             json.dumps(seen["servers"], ensure_ascii=False), stamp, stamp, pid))
-    with db() as conn:
-        return platform_public(conn.execute("SELECT * FROM platforms WHERE id=?", (pid,)).fetchone())
+        rows = conn.execute("SELECT * FROM consoles ORDER BY id").fetchall()
+    return {"ok": True, "items": [console_public(r) for r in rows]}
 
 
-@app.get("/api/platforms")
-async def list_platforms(admin: str = Depends(get_admin)):
-    with db() as conn:
-        rows = conn.execute("SELECT * FROM platforms ORDER BY id").fetchall()
-    return {"ok": True, "items": [platform_public(r) for r in rows]}
-
-
-@app.post("/api/platforms")
-async def add_platform(body: PlatformIn, admin: str = Depends(get_admin)):
-    cookie = wispbyte.normalize_cookie(body.cookie)
-    if not wispbyte.has_ticket(cookie):
-        raise HTTPException(status_code=400,
-                            detail="贴进来的内容里没有 connect.sid 会话票据，整段 Cookie 原样贴就行")
+@app.post("/api/consoles")
+async def add_console(body: ConsoleIn, admin: str = Depends(get_admin)):
+    url = str(body.url or "").strip().rstrip("/")
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="地址得是 http(s):// 开头")
     with db() as conn:
         cur = conn.execute(
-            """INSERT INTO platforms(kind,label,origin,cookie,keepalive_days,enabled,created_at,updated_at)
-               VALUES(?,?,?,?,?,?,?,?)""",
-            (body.kind.strip() or "wispbyte", body.label.strip()[:120],
-             (body.origin.strip() or wispbyte.ORIGIN).rstrip("/"), cookie,
-             float(body.keepalive_days or 7), 1 if body.enabled else 0, now_iso(), now_iso()))
-        pid = int(cur.lastrowid or conn.execute("SELECT MAX(id) AS id FROM platforms").fetchone()["id"])
-    return {"ok": True, "item": await platform_ping(pid)}
+            "INSERT INTO consoles(name,url,token,enabled,created_at) VALUES(?,?,?,?,?)",
+            (str(body.name or "").strip()[:120] or "另一个后台", url, (body.token or "").strip(),
+             1 if body.enabled is not False else 0, now_iso()))
+        cid = int(cur.lastrowid or conn.execute("SELECT MAX(id) AS id FROM consoles").fetchone()["id"])
+        row = conn.execute("SELECT * FROM consoles WHERE id=?", (cid,)).fetchone()
+    return {"ok": True, "item": console_public(row)}
 
 
-@app.post("/api/platforms/{pid}/ping")
-async def ping_platform(pid: int, admin: str = Depends(get_admin)):
-    return {"ok": True, "item": await platform_ping(pid)}
-
-
-@app.delete("/api/platforms/{pid}")
-async def delete_platform(pid: int, admin: str = Depends(get_admin)):
+@app.patch("/api/consoles/{cid}")
+async def patch_console(cid: int, body: ConsoleIn, admin: str = Depends(get_admin)):
+    fields, values = [], []
+    for name in ("name", "url", "token", "enabled"):
+        value = getattr(body, name)
+        if value is not None:
+            fields.append(f"{name}=?")
+            values.append(int(value) if name == "enabled" else str(value).strip().rstrip("/") if name == "url" else str(value).strip())
+    if not fields:
+        raise HTTPException(status_code=400, detail="没说要改什么")
+    values.append(cid)
     with db() as conn:
-        cur = conn.execute("DELETE FROM platforms WHERE id=?", (pid,))
-    if not cur.rowcount:
-        raise HTTPException(status_code=404, detail="没有这个平台")
-    return {"ok": True}
+        cur = conn.execute(f"UPDATE consoles SET {', '.join(fields)} WHERE id=?", tuple(values))
+        if not cur.rowcount:
+            raise HTTPException(status_code=404, detail="没有这个后台")
+        row = conn.execute("SELECT * FROM consoles WHERE id=?", (cid,)).fetchone()
+    return {"ok": True, "item": console_public(row)}
 
 
-@app.post("/api/platforms/{pid}/handoff")
-async def platform_handoff(pid: int, request: Request, admin: str = Depends(get_admin)):
-    """Hand out a short-lived, already-authorized link into one platform's own console.
+@app.get("/api/consoles/{cid}/open")
+async def open_console(cid: int, admin: str = Depends(get_admin)):
+    """The link to hand the browser: the other console, already carrying its token.
 
-    Opening /p/<id> bare still asks for a login; arriving here from our console
-    rides on a fifteen-minute ticket, so the operator never re-authenticates.
+    Landing there straight still asks for a login; coming from our console rides
+    on a ticket, so nobody has to authenticate twice. That ticket is the entry's
+    own stored token when it has one, otherwise the rolling one both sides can
+    derive from the shared secret.
     """
     with db() as conn:
-        row = conn.execute("SELECT id, origin FROM platforms WHERE id=?", (pid,)).fetchone()
+        row = conn.execute("SELECT * FROM consoles WHERE id=?", (cid,)).fetchone()
     if not row:
-        raise HTTPException(status_code=404, detail="没有这个平台")
-    ticket = secrets.token_urlsafe(32)
+        raise HTTPException(status_code=404, detail="没有这个后台")
+    token = str(row["token"] or "").strip() or handoff_ticket()
+    return {"ok": True, "url": str(row["url"]) + (f"/?t={token}" if token else "/")}
+
+
+@app.delete("/api/consoles/{cid}")
+async def remove_console(cid: int, admin: str = Depends(get_admin)):
     with db() as conn:
-        conn.execute("INSERT INTO sessions(token,username,expires_at) VALUES(?,?,?)",
-                     (ticket, admin, time.time() + 900))
-    return {"ok": True, "panel_url": str(row["origin"] or ""),
-            "url": f"{public_origin(request)}/p/{pid}?t={ticket}"}
-
-
-async def platform_keepalive_loop() -> None:
-    """Wake each enabled platform on its own schedule so its ticket never expires."""
-    while True:
-        try:
-            with db() as conn:
-                rows = conn.execute("SELECT id,last_ping_at,keepalive_days FROM platforms WHERE enabled=1").fetchall()
-            for row in rows:
-                last = str(row["last_ping_at"] or "")
-                age = 1e9
-                if last:
-                    try:
-                        age = (datetime.now(timezone.utc) - datetime.fromisoformat(last)).total_seconds() / 86400
-                    except ValueError:
-                        age = 1e9
-                if age >= float(row["keepalive_days"] or 7):
-                    try:
-                        await platform_ping(int(row["id"]))
-                    except HTTPException as exc:
-                        print(f"platform-keepalive-skipped: {exc.detail}", flush=True)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            print("platform-keepalive-failed", repr(exc), flush=True)
-        await asyncio.sleep(3600)
+        cur = conn.execute("DELETE FROM consoles WHERE id=?", (cid,))
+    if not cur.rowcount:
+        raise HTTPException(status_code=404, detail="没有这个后台")
+    return {"ok": True}
 
 
 @app.get("/api/backup")
@@ -1733,10 +1666,4 @@ async def relay_v1(rest: str, request: Request):
 
 @app.get("/")
 async def index():
-    return FileResponse(os.path.join(STATIC_DIR, "index.html"))
-
-
-@app.get("/p/{pid}")
-async def platform_console(pid: int):
-    """The same console, opened on one platform. Authorization still required."""
     return FileResponse(os.path.join(STATIC_DIR, "index.html"))

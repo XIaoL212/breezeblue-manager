@@ -48,7 +48,7 @@
       <a data-view="voice"><i>♪</i>音色工坊</a>
       <a data-view="relay"><i>⇄</i>API中转</a>
       <a data-view="keys"><i>⚿</i>中转密钥</a>
-      <a data-view="fleet"><i>▦</i>服务器平台</a>
+        <a data-view="servers"><i>▦</i>服务器管理</a>
       <a data-view="logs"><i>≡</i>签到日志</a>
       <a data-view="backup"><i>⛨</i>数据备份</a>
     </nav>
@@ -144,17 +144,13 @@
       </div>
     </section>
 
-    <section id="view-fleet" class="view">
+    <section id="view-servers" class="view">
       <div class="panel">
-        <div class="panel-head"><h3>接入的平台</h3><button class="btn primary small" id="addPlatformBtn">+ 添加平台</button></div>
+        <div class="panel-head"><h3>各台机器自己的后台</h3><button class="btn primary small" id="addConsoleBtn">+ 接入后台</button></div>
         <div style="display:grid;gap:12px;padding:16px">
-          <p style="color:var(--muted);font-size:13px;margin:0">别人家的服务器托管平台。登录后把整段 Cookie 原样贴进来就行，后台按这里的间隔替它打一次请求，会话票据的有效期就被推着往前走，不需要你再去登录。</p>
-          <div class="table-wrap"><table id="platformTable"></table></div>
+          <p style="color:var(--muted);font-size:13px;margin:0">这边只留入口。每台机器自己的保活、签到和状态读数，跑在它自己那台的后台里；这里点「打开」会带着一张 15 分钟的票跳过去，落地不用再登一次。地址直接给别人，那边照样要登录。</p>
+          <div class="table-wrap"><table id="consoleTable"></table></div>
         </div>
-      </div>
-      <div class="panel">
-        <div class="panel-head"><h3>机器状态</h3><span style="color:var(--muted);font-size:12px">读数来自各平台自己的接口，点刷新就是重新取一次</span></div>
-        <div class="table-wrap"><table id="fleetTable"></table></div>
       </div>
     </section>
     <section id="view-logs" class="view">
