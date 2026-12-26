@@ -86,10 +86,35 @@ def row_platform(row) -> str:
     return stored or platform_of(row["base_url"] if "base_url" in row.keys() else "")
 
 
+BREEZEBLUE_KNOWN_HOSTS = {
+    "",
+    "https://api.breeze.blue",
+    "https://api.breezeblue.ai",
+    "https://pre-api.breeze.blue",
+}
+
+
+def account_base_url(row) -> str:
+    """Where this row's upstream lives.
+
+    BreezeBlue rows were saved with the old api.breeze.blue host baked into the
+    database. When that host gets blocked from our egress, a single
+    BREEZEBLUE_API_BASE_URL change should move every default-host account with it;
+    a custom base_url on a BreezeBlue-compatible site is left untouched.
+    """
+    try:
+        base = str(row["base_url"] or "").rstrip("/")
+    except (IndexError, KeyError):
+        base = ""
+    if row_platform(row) == "breezeblue" and base.lower() in BREEZEBLUE_KNOWN_HOSTS:
+        return API_BASE_URL
+    return base or API_BASE_URL
+
+
 def upstream_origin(row) -> str:
     """Origin only: the request arrives on our own /v1 prefix, and that prefix has
     to survive the trip, so a stored base_url ending in /v1 is trimmed here."""
-    base = str(row["base_url"] or API_BASE_URL).rstrip("/")
+    base = account_base_url(row).rstrip("/")
     return base[:-3] if base.lower().endswith("/v1") else base
 AUTO_CHECKIN_ENABLED = os.environ.get("BREEZEBLUE_AUTO_CHECKIN", "1").lower() not in ("0", "false", "no", "off")
 AUTO_CHECKIN_INTERVAL = float(os.environ.get("BREEZEBLUE_CHECKIN_INTERVAL", "3600"))
@@ -216,7 +241,7 @@ def account_public(row, include_catalog: bool = False) -> Optional[dict]:
     status = str(row["status"] or "pending_login")
     if not status:
         status = "connected" if row["api_key"] else "pending_login"
-    upstream = str(row["base_url"] or API_BASE_URL)
+    upstream = account_base_url(row)
     result = {
         "id": int(row["id"]),
         "label": str(row["label"] or f"BreezeBlue #{row['id']}"),
@@ -312,7 +337,10 @@ async def breezeblue_web_login(email: str, password: str, fingerprint: dict) -> 
     except Exception:
         payload = {}
     if response.status_code >= 400:
-        message = str(payload.get("detail") or payload.get("error") or response.text)[:500]
+        raw_message = payload.get("detail") or payload.get("error") if isinstance(payload, dict) else ""
+        message = breezeblue.clean_error_text(raw_message or response.text)[:500]
+        if not message or "<" in message:
+            message = f"上游返回 HTTP {response.status_code}（登录接口被拦截或暂时不可用）"
         status = response.status_code if response.status_code in (400, 401, 403, 422, 429) else 502
         raise HTTPException(status, f"BreezeBlue 登录失败：{message}")
     if str(payload.get("status") or "") != "authenticated":
@@ -355,7 +383,7 @@ async def breezeblue_sync_account(account_id: int) -> dict:
     if not key:
         raise HTTPException(400, "BreezeBlue API Key 尚未配置")
     try:
-        snapshot = await breezeblue.account_snapshot(key, API_BASE_URL)
+        snapshot = await breezeblue.account_snapshot(key, account_base_url(row))
     except breezeblue.BreezeBlueError as exc:
         update_account_error(account_id, str(exc))
         status = exc.status_code if 400 <= exc.status_code < 600 else 502
@@ -437,16 +465,17 @@ async def breezeblue_claim_daily(account_id: int, force: bool = True) -> dict:
         await breezeblue_auto_login(account_id, create_key=False)
         row = get_account_row(account_id)
     response = await breezeblue_web_request(row, "POST", "/api/credits/daily-claim")
-    if response.status_code in (401, 403, 409):
+    html_block = "html" in str(response.headers.get("content-type", "")).lower() or response.text.lstrip()[:15].lower().startswith(("<!doctype", "<html"))
+    if response.status_code in (401, 403, 409) and not html_block:
         await breezeblue_auto_login(account_id, create_key=False)
         row = get_account_row(account_id)
         response = await breezeblue_web_request(row, "POST", "/api/credits/daily-claim")
     try:
         payload = response.json()
     except Exception:
-        payload = {"detail": response.text[:500]}
+        payload = {"detail": breezeblue.clean_error_text(response.text)[:500] or f"BreezeBlue HTTP {response.status_code}"}
     if response.status_code >= 400:
-        text = str(payload.get("detail") if isinstance(payload, dict) else payload)[:400]
+        text = breezeblue.clean_error_text(payload.get("detail") if isinstance(payload, dict) else payload)[:400]
         status = response.status_code if response.status_code in (401, 403, 422, 429) else 502
         update_account_error(account_id, f"签到失败：{text}")
         raise HTTPException(status, f"BreezeBlue 签到失败：{text}")
@@ -1020,7 +1049,7 @@ async def clone_voice(
         raw, mime = await extract_audio_from_video(raw, file.filename)
     else:
         mime = file.content_type or "application/octet-stream"
-    base_url = str(row["base_url"] or API_BASE_URL)
+    base_url = account_base_url(row)
     try:
         preview = await breezeblue.clone_preview(
             str(row["api_key"]),
@@ -1100,7 +1129,7 @@ async def design_voice(aid: int, body: VoiceDesignIn, admin: str = Depends(get_a
             model_id=body.model_id,
             language_code=body.language_code,
             preview_count=body.preview_count,
-            base_url=str(row["base_url"] or API_BASE_URL),
+            base_url=account_base_url(row),
         )
     except breezeblue.BreezeBlueError as exc:
         raise upstream_error(exc)
@@ -1122,7 +1151,7 @@ async def save_voice(aid: int, body: VoiceSaveIn, admin: str = Depends(get_admin
             name=body.name,
             language_code=body.language_code,
             description=body.description,
-            base_url=str(row["base_url"] or API_BASE_URL),
+            base_url=account_base_url(row),
         )
     except breezeblue.BreezeBlueError as exc:
         raise upstream_error(exc)
@@ -1143,7 +1172,7 @@ async def remove_saved_voice(aid: int, voice_id: str, admin: str = Depends(get_a
         raise HTTPException(409, "BreezeBlue API Key 尚未生成")
     try:
         removed = await breezeblue.delete_voice(
-            str(row["api_key"]), voice_id=voice_id, base_url=str(row["base_url"] or API_BASE_URL)
+            str(row["api_key"]), voice_id=voice_id, base_url=account_base_url(row)
         )
     except breezeblue.BreezeBlueError as exc:
         raise upstream_error(exc)

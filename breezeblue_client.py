@@ -3,13 +3,29 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
+import re
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
 
-DEFAULT_BASE_URL = "https://api.breeze.blue"
+DEFAULT_BASE_URL = os.environ.get("BREEZEBLUE_API_BASE_URL", "https://api.breeze.blue").rstrip("/")
+
+
+def clean_error_text(value: Any) -> str:
+    """Turn an upstream error body into one readable line.
+
+    A WAF/edge rejection comes back as a full HTML page; pasting that into a toast
+    or the account list buries the useful status code under markup.
+    """
+    text = str(value or "").strip()
+    if "<" in text and ">" in text:
+        text = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ", text, flags=re.I | re.S)
+        text = re.sub(r"<[^>]+>", " ", text)
+        text = text.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+    return re.sub(r"\s+", " ", text).strip()
 
 
 class BreezeBlueError(RuntimeError):
@@ -35,10 +51,10 @@ def _error_from_response(response: httpx.Response) -> BreezeBlueError:
     try:
         payload = response.json()
     except Exception:
-        payload = {"detail": response.text[:800]}
+        payload = {"detail": clean_error_text(response.text)[:500] or f"BreezeBlue HTTP {response.status_code}"}
     detail = payload.get("detail") if isinstance(payload, dict) else ""
     message = payload.get("error") if isinstance(payload, dict) else ""
-    message = str(message or detail or f"BreezeBlue HTTP {response.status_code}")
+    message = clean_error_text(message or detail or f"BreezeBlue HTTP {response.status_code}")[:500]
     code = str(payload.get("code") or "") if isinstance(payload, dict) else ""
     retry_after = response.headers.get("retry-after", "0")
     try:
@@ -94,9 +110,9 @@ async def request(
     return response
 
 
-async def _json_or_empty(api_key: str, path: str, params: dict | None = None):
+async def _json_or_empty(api_key: str, path: str, params: dict | None = None, *, base_url: str = DEFAULT_BASE_URL):
     """Return the decoded JSON body (dict, list, or scalar) without reshaping."""
-    response = await request(api_key, "GET", path, params=params)
+    response = await request(api_key, "GET", path, params=params, base_url=base_url)
     try:
         return response.json()
     except Exception:
@@ -153,7 +169,7 @@ async def account_snapshot(api_key: str, base_url: str = DEFAULT_BASE_URL) -> di
 
     async def safe_json(path: str, params: dict | None = None):
         try:
-            return await _json_or_empty(api_key, path, params), ""
+            return await _json_or_empty(api_key, path, params, base_url=base_url), ""
         except BreezeBlueError as exc:
             return {}, str(exc)
 
