@@ -461,6 +461,7 @@ async def breezeblue_claim_daily(account_id: int, force: bool = True) -> dict:
         raise HTTPException(404, "要找的账户不在这个后台里")
     if not force and is_today(row["last_checkin_at"]):
         return {"ok": True, "already_claimed": True, "skipped": True, "item": account_public(row)}
+    previous_balance = float(row["credits"] or 0)
     if not row["web_session"]:
         await breezeblue_auto_login(account_id, create_key=False)
         row = get_account_row(account_id)
@@ -486,17 +487,35 @@ async def breezeblue_claim_daily(account_id: int, force: bool = True) -> dict:
     except Exception:
         summary = {}
     summary = summary if isinstance(summary, dict) else {}
-    already_claimed = bool(payload.get("already_claimed") if isinstance(payload, dict) else False)
+    payload_dict = payload if isinstance(payload, dict) else {}
+    already_claimed = bool(payload_dict.get("already_claimed"))
+    claimed_flag = payload_dict.get("claimed")
     claimed_today = bool(summary.get("daily_claim_claimed_today")) or already_claimed
     balance = float(summary.get("balance") or summary.get("credits") or row["credits"] or 0)
-    reward = extract_amount(payload if isinstance(payload, dict) else {}, summary)
-    claimed_at = now_iso() if claimed_today or response.status_code < 400 else str(row["last_checkin_at"] or "")
+    # Prefer the amount the upstream says it actually issued. ``daily_claim_amount``
+    # is only the face value of today's reward and stays 400 even when the day was
+    # already claimed and zero credits moved.
+    issued = payload_dict.get("credits_issued")
+    if issued is not None:
+        try:
+            reward = max(0.0, float(issued or 0))
+        except (TypeError, ValueError):
+            reward = 0.0
+    elif already_claimed or claimed_flag is False:
+        reward = 0.0
+    else:
+        delta = balance - previous_balance
+        reward = delta if delta > 0 else extract_amount(payload_dict, summary)
+    if already_claimed and is_today(row["last_checkin_at"]):
+        claimed_at = str(row["last_checkin_at"])
+    else:
+        claimed_at = now_iso() if claimed_today or response.status_code < 400 else str(row["last_checkin_at"] or "")
     with db() as conn:
         conn.execute(
             "UPDATE accounts SET credits=?,last_checkin_at=?,last_reward=?,last_error='',updated_at=? WHERE id=?",
-            (balance, claimed_at, str(reward or payload if reward else payload), now_iso(), int(account_id)),
+            (balance, claimed_at, str(reward), now_iso(), int(account_id)),
         )
-    add_checkin_log(account_id, "success", reward, balance, "" if response.status_code < 400 else "already claimed")
+    add_checkin_log(account_id, "success", reward, balance, "already claimed" if already_claimed else "")
     try:
         await breezeblue_sync_account(account_id)
     except Exception:
@@ -1232,6 +1251,93 @@ async def create_account_key(aid: int, body: Optional[KeyIn] = None, admin: str 
     body = body or KeyIn()
     result = await breezeblue_create_key_internal(aid, body.name, body.credit_limit)
     return {"ok": True, **result}
+
+
+@app.get("/api/credits/ledger")
+async def credits_ledger(admin: str = Depends(get_admin)):
+    """Merge every BreezeBlue account's recent top-ups and charges.
+
+    The developer API's ``/v1/balance`` already carries the exact ledger entries:
+    ``topups`` says when credits were added (including daily claims) and ``charges``
+    says which request consumed them. The manager only needs to fan out with each
+    account's own API key and put the rows on one timeline.
+    """
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM accounts WHERE enabled=1 ORDER BY id").fetchall()
+    targets = [row for row in rows if row_platform(row) == "breezeblue"]
+
+    async def fetch(row):
+        aid = int(row["id"])
+        account = mask_email(str(row["email"] or ""))
+        label = str(row["label"] or account or f"#{aid}")
+        meta = {"id": aid, "label": label, "email": account, "credits": float(row["credits"] or 0)}
+        key = str(row["api_key"] or "")
+        if not key:
+            return meta, [], {"account_id": aid, "account": account or label, "message": "还没创建 API Key，读不到上游积分流水"}
+        try:
+            response = await breezeblue.request(key, "GET", "/v1/balance", base_url=account_base_url(row))
+            payload = response.json()
+        except breezeblue.BreezeBlueError as exc:
+            return meta, [], {"account_id": aid, "account": account or label, "message": str(exc)[:300]}
+        except Exception as exc:  # noqa: BLE001
+            return meta, [], {"account_id": aid, "account": account or label, "message": f"读取失败：{exc}"[:300]}
+        if not isinstance(payload, dict):
+            return meta, [], {"account_id": aid, "account": account or label, "message": "上游返回了无法识别的余额数据"}
+        try:
+            meta["credits"] = float(payload.get("balance") or meta["credits"])
+        except (TypeError, ValueError):
+            pass
+        events = []
+        for entry in payload.get("topups") or []:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                amount = float(entry.get("amount") or 0)
+            except (TypeError, ValueError):
+                amount = 0.0
+            events.append({
+                "account_id": aid,
+                "account": account or label,
+                "kind": "topup",
+                "amount": amount,
+                "time": str(entry.get("created_at") or ""),
+                "title": str(entry.get("description") or "积分入账"),
+                "detail": str(entry.get("id") or ""),
+                "status": None,
+            })
+        for entry in payload.get("charges") or []:
+            if not isinstance(entry, dict):
+                continue
+            raw_amount = entry.get("amount")
+            if raw_amount is None:
+                raw_amount = float(entry.get("amount_millicredits") or 0) / 1000.0
+            try:
+                amount = abs(float(raw_amount or 0))
+            except (TypeError, ValueError):
+                amount = 0.0
+            events.append({
+                "account_id": aid,
+                "account": account or label,
+                "kind": "charge",
+                "amount": -amount,
+                "time": str(entry.get("created_at") or ""),
+                "title": str(entry.get("action_code") or "积分消耗"),
+                "detail": str(entry.get("endpoint") or ""),
+                "status": entry.get("status"),
+            })
+        return meta, events, None
+
+    results = await asyncio.gather(*(fetch(row) for row in targets)) if targets else []
+    accounts = []
+    items = []
+    errors = []
+    for meta, events, error in results:
+        accounts.append(meta)
+        items.extend(events)
+        if error:
+            errors.append(error)
+    items.sort(key=lambda item: str(item.get("time") or ""), reverse=True)
+    return {"ok": True, "fetched_at": now_iso(), "accounts": accounts, "items": items, "errors": errors}
 
 
 @app.get("/api/logs")

@@ -132,3 +132,14 @@ tr:hover td{background:var(--panel2)}
 .toast.show{opacity:1}
 
 #relayMedia audio { width: 100%; height: 36px; }
+
+/* Credit ledger: increases and charges share one timeline. */
+.ledger-summary{padding:10px 18px;border-bottom:1px solid var(--line);color:var(--muted);font-size:12.5px;display:flex;gap:18px;flex-wrap:wrap}
+.ledger-summary b{color:var(--txt);font-weight:600;font-variant-numeric:tabular-nums}
+.ledger-summary .in{color:var(--accent2)}
+.ledger-summary .out{color:var(--warn)}
+.ledger-errors{padding:10px 18px;border-bottom:1px solid var(--line);color:var(--warn);font-size:12.5px;display:grid;gap:4px}
+.ledger-time{white-space:nowrap;color:var(--muted);font-variant-numeric:tabular-nums}
+.ledger-amount-in{color:var(--accent2);font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap}
+.ledger-amount-out{color:var(--warn);font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap}
+.ledger-detail{color:var(--muted);font-size:12px;word-break:break-all}

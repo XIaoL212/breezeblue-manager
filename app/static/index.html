@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>BreezeBlue 账户管理</title>
-<link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/app.css?v=2">
 </head>
 <body>
 <!-- Login Page -->
@@ -45,6 +45,7 @@
     <nav id="nav">
       <a data-view="dash" class="active"><i>▤</i>概览</a>
       <a data-view="accounts"><i>♟</i>账户列表</a>
+      <a data-view="ledger"><i>◎</i>积分流水</a>
       <a data-view="voice"><i>♪</i>音色工坊</a>
       <a data-view="relay"><i>⇄</i>API中转</a>
       <a data-view="keys"><i>⚿</i>中转密钥</a>
@@ -153,6 +154,20 @@
         </div>
       </div>
     </section>
+    <section id="view-ledger" class="view">
+      <div class="panel">
+        <div class="panel-head">
+          <h3>积分流水</h3>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <select id="ledgerAccount" style="min-width:190px"></select>
+            <button class="btn ghost small" id="refreshLedgerBtn">刷新</button>
+          </div>
+        </div>
+        <div id="ledgerSummary" class="ledger-summary"></div>
+        <div id="ledgerErrors" class="ledger-errors hidden"></div>
+        <div class="table-wrap"><table id="ledgerTable"></table></div>
+      </div>
+    </section>
     <section id="view-logs" class="view">
       <div class="panel">
         <div class="panel-head"><h3>签到日志</h3><button class="btn ghost small" id="refreshLogsBtn">刷新</button></div>
@@ -172,6 +187,6 @@
 
 <div id="modal" class="modal-wrap hidden"><div class="modal" id="modalBox"></div></div>
 <div id="toast" class="toast hidden"></div>
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v=3"></script>
 </body>
 </html>

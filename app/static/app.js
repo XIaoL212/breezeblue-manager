@@ -93,6 +93,7 @@ function switchView(name) {
   const titles = {
     dash: ["概览", "账户与签到状态"],
     accounts: ["账户列表", "按渠道分开管理账户与 Key"],
+    ledger: ["积分流水", "每个账户什么时候入账、什么时候消耗"],
     voice: ["音色工坊", "上传音频或视频克隆声音，或按描述生成新音色"],
     relay: ["API 中转", "本地把 base_url 指到这里，鉴权照旧用该账户的 Key"],
     keys: ["中转密钥", "本后台发出去的 Key：限定渠道、模型和额度"],
@@ -104,6 +105,7 @@ function switchView(name) {
   document.getElementById("viewSub").textContent = titles[name]?.[1] || "";
   if (name === "dash") loadStats();
   if (name === "accounts") loadAccounts();
+  if (name === "ledger") loadLedger();
   if (name === "logs") loadLogs();
   if (name === "relay") loadRelayDefaults();
   if (name === "keys") loadKeys();
@@ -675,6 +677,90 @@ async function loadLogs() {
     toast(err.message, "err");
   }
 }
+
+// --- 积分流水：合并各账户的入账与消耗 ---------------------------------------
+let ledgerData = { accounts: [], items: [], errors: [], fetched_at: "" };
+
+function ledgerTime(value) {
+  if (!value) return "-";
+  const date = new Date(value);
+  if (isNaN(date.getTime())) return String(value);
+  const p = function (n) { return String(n).padStart(2, "0"); };
+  return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())} ${p(date.getHours())}:${p(date.getMinutes())}:${p(date.getSeconds())}`;
+}
+
+function ledgerAmount(value) {
+  const n = Number(value || 0);
+  const body = Math.abs(n).toLocaleString("zh-CN", { maximumFractionDigits: 4 });
+  return (n >= 0 ? "+" : "-") + body;
+}
+
+function renderLedger() {
+  const select = document.getElementById("ledgerAccount");
+  const chosen = select.value || "all";
+  const accounts = ledgerData.accounts || [];
+  select.innerHTML = '<option value="all">全部账户</option>' + accounts.map(function (a) {
+    const name = a.email || a.label || ("#" + a.id);
+    return `<option value="${a.id}">${esc(name)}（${Number(a.credits || 0).toLocaleString("zh-CN")}）</option>`;
+  }).join("");
+  select.value = accounts.some(function (a) { return String(a.id) === chosen; }) ? chosen : "all";
+  const current = select.value;
+  const items = (ledgerData.items || []).filter(function (it) {
+    return current === "all" || String(it.account_id) === current;
+  });
+  const errors = (ledgerData.errors || []).filter(function (e) {
+    return current === "all" || String(e.account_id) === current;
+  });
+  const topup = items.reduce(function (sum, it) { return sum + (it.kind === "topup" ? Number(it.amount || 0) : 0); }, 0);
+  const spent = items.reduce(function (sum, it) { return sum + (it.kind === "charge" ? Number(it.amount || 0) : 0); }, 0);
+  document.getElementById("ledgerSummary").innerHTML =
+    `<span>共 <b>${items.length}</b> 条记录</span>` +
+    `<span>入账合计 <b class="in">+${topup.toLocaleString("zh-CN", { maximumFractionDigits: 4 })}</b></span>` +
+    `<span>消耗合计 <b class="out">-${Math.abs(spent).toLocaleString("zh-CN", { maximumFractionDigits: 4 })}</b></span>` +
+    (ledgerData.fetched_at ? `<span>读取于 ${esc(String(ledgerData.fetched_at).replace("T", " ").slice(0, 19))}</span>` : "") +
+    `<span>上游每个账户返回最近 20 条入账 / 20 条消耗</span>`;
+  const errBox = document.getElementById("ledgerErrors");
+  if (errors.length) {
+    errBox.classList.remove("hidden");
+    errBox.innerHTML = errors.map(function (e) {
+      return `<div>${esc(e.account || ("#" + e.account_id))}：${esc(e.message || "读取失败")}</div>`;
+    }).join("");
+  } else {
+    errBox.classList.add("hidden");
+    errBox.innerHTML = "";
+  }
+  const table = document.getElementById("ledgerTable");
+  if (!items.length) {
+    table.innerHTML = "<tr><td colspan='5' style='text-align:center;color:var(--muted);padding:30px'>暂无积分流水</td></tr>";
+    return;
+  }
+  let html = "<thead><tr><th>时间</th><th>账户</th><th>类型</th><th>变动</th><th>说明</th></tr></thead><tbody>";
+  for (const it of items) {
+    const isTopup = it.kind === "topup";
+    const tag = isTopup ? '<span class="tag success">入账</span>' : '<span class="tag warning">消耗</span>';
+    const amount = `<span class="${isTopup ? "ledger-amount-in" : "ledger-amount-out"}">${esc(ledgerAmount(it.amount))}</span>`;
+    const detail = it.detail ? `<div class="ledger-detail">${esc(it.detail)}</div>` : "";
+    const status = (it.status && !isTopup) ? ` <span class="ledger-detail">HTTP ${esc(it.status)}</span>` : "";
+    html += `<tr><td class="ledger-time">${esc(ledgerTime(it.time))}</td><td>${esc(it.account || "")}</td><td>${tag}</td><td>${amount}</td>` +
+      `<td>${esc(it.title || "")}${status}${detail}</td></tr>`;
+  }
+  table.innerHTML = html + "</tbody>";
+}
+
+async function loadLedger() {
+  const table = document.getElementById("ledgerTable");
+  table.innerHTML = "<tr><td colspan='5' style='text-align:center;color:var(--muted);padding:30px'>正在读取上游积分流水…</td></tr>";
+  try {
+    ledgerData = await api("/credits/ledger");
+    renderLedger();
+  } catch (err) {
+    table.innerHTML = `<tr><td colspan='5' style='text-align:center;color:var(--danger);padding:30px'>${esc(err.message || "读取失败")}</td></tr>`;
+    toast(err.message, "err");
+  }
+}
+
+document.getElementById("ledgerAccount").addEventListener("change", renderLedger);
+document.getElementById("refreshLedgerBtn").addEventListener("click", loadLedger);
 
 function fillSelect(id, pairs, placeholder) {
   const el = document.getElementById(id);
